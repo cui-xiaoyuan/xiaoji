@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="records" path="records/" />
+    <external-files-path name="ext_records" path="records/" />
+    <cache-path name="cache" path="." />
+</paths>

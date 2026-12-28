@@ -1,0 +1,10 @@
+[Unit]
+Description=Xiaoji private application socket
+[Socket]
+ListenStream=/run/xiaoji-memory.sock
+SocketUser=www
+SocketGroup=www
+SocketMode=0600
+RemoveOnStop=true
+[Install]
+WantedBy=sockets.target

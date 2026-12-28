@@ -1,0 +1,7 @@
+[Unit]
+Description=Daily backup of Xiaoji
+[Timer]
+OnCalendar=*-*-* 04:15:00 Asia/Shanghai
+Persistent=true
+[Install]
+WantedBy=timers.target

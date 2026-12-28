@@ -1,0 +1,26 @@
+[Unit]
+Description=Xiaoji memory service
+Requires=xiaoji-memory.socket
+After=xiaoji-memory.socket
+
+[Service]
+User=xiaoji
+Group=xiaoji
+WorkingDirectory=/var/lib/xiaoji
+ExecStart=/www/server/python_manager/versions/3.12.0/bin/python3 -I -B /opt/xiaoji/gateway.py
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/xiaoji
+ReadOnlyPaths=/var/lib/xiaoji/devices
+RestrictAddressFamilies=AF_UNIX
+LimitCORE=0
+MemoryMax=128M
+Restart=on-failure
+RestartSec=3

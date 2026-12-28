@@ -1,0 +1,13 @@
+[Unit]
+Description=Encrypted snapshot for Xiaoji personal database
+
+[Service]
+Type=oneshot
+UMask=0077
+Nice=15
+TimeoutStartSec=10min
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full
+NoNewPrivileges=true
+ExecStart=/www/server/python_manager/versions/3.12.0/bin/python3 -I -B /opt/xiaoji/backup.py

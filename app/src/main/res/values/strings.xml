@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">小记</string>
+    <string name="notification_channel_name">语音助手</string>
+    <string name="notification_title">小记正在待命</string>
+    <string name="notification_text">说「大肥鱼」唤醒我</string>
+</resources>
