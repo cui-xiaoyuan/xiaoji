@@ -185,7 +185,14 @@ class MainActivity : ComponentActivity() {
                 com.incxy.xiaoji.ui.FeedbackDialog(savedFeedback) { savedFeedback="" }
             when (page) {
                 Page.Home -> AssistantScreen(snapshot, book, hasMic,
-                    onMic = { if (snapshot.phase == Phase.IDLE && hasMic) testWake() else start() },
+                    onMic = {
+                        when (snapshot.phase) {
+                            Phase.THINKING, Phase.SPEAKING -> startService(Intent(this@MainActivity,
+                                XiaojiService::class.java).setAction(XiaojiService.ACTION_INTERRUPT))
+                            Phase.IDLE -> testWake()
+                            else -> start()
+                        }
+                    },
                     onWrite = { page = Page.Write },
                     onInsights = { page = Page.Insights },
                     onSettings = { page = Page.Settings }, onWakeHistory = { page = Page.Wakes },

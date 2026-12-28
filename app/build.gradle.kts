@@ -12,8 +12,8 @@ android {
         applicationId = "com.incxy.xiaoji.community"
         minSdk = 26
         targetSdk = 33
-        versionCode = 12
-        versionName = "2.9.1-wake"
+        versionCode = 13
+        versionName = "3.0"
         testInstrumentationRunner = "com.incxy.xiaoji.SilentProbe"
         ndk {
             abiFilters += listOf("arm64-v8a")

@@ -221,6 +221,7 @@ internal fun SettingsPanel(
                 Hint(snapshot.error ?: snapshot.hint)
                 if (snapshot.timing.isNotBlank()) Hint(snapshot.timing)
             }
+            VoicePreferences(settings,snapshot)
             Section("安静时段") {
                 var hours by remember { mutableStateOf(settings.quietHours) }
                 Text(when {
@@ -308,8 +309,8 @@ internal fun SettingsPanel(
                     trailingIcon = { TextButton(onClick = { revealed = !revealed }) { Text(if (revealed) "隐藏" else "显示") } })
                 OutlinedTextField(model,{ model = it; settings.model = it },Modifier.fillMaxWidth(),
                     singleLine = true,label = { Text("模型") }, shape = RoundedCornerShape(16.dp))
-                Hint("没有密钥时，语音输入按原话记录。启用 AI 后，相关记录可能作为问答上下文发送给模型。")
-                ToggleRow("允许联网搜索","单独控制网页搜索，不影响 AI 和记忆库同步",settings.webSearch) {
+                Hint("没有密钥时，明确记事可按原话保存。启用 AI 后，相关记录可能作为问答上下文发送给模型。")
+                ToggleRow("允许联网搜索","明确要求或由 AI 判断需要时查网页。关闭不影响普通 AI 和记忆同步。",settings.webSearch) {
                     settings.webSearch = it
                 }
             }
@@ -581,5 +582,77 @@ internal fun EditPanel(store:RecordStore, record:VoiceRecord, preview:List<Revis
                 }
             }) {Text("确认")} },
             dismissButton={TextButton(onClick={confirm=null}){Text("取消")}})
+    }
+}
+
+
+@Composable
+internal fun VoicePreferences(settings:Settings,snapshot:AssistantSnapshot) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var checking by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf(emptyList<String>()) }
+    var termsOpen by remember { mutableStateOf(false) }
+    Section("对话与识别") {
+        ToggleRow("直接插话","连续对话开启时，说「停」结束，或说「等一下」再追问。",settings.bargeIn) {
+            settings.bargeIn=it
+        }
+        Hint(snapshot.echo)
+        ToggleRow("智能语音复核","将疑似含英文名的部分问句音频发给 DeepSeek，可能计费。关闭后只在本机转写。",settings.hybrid) {
+            settings.hybrid=it
+        }
+        Link("个人词库") { termsOpen=!termsOpen }
+        if (termsOpen) TermEditor(settings)
+    }
+    Section("连接检测") {
+        Hint("用示例问题检测 AI 和网页搜索，可能计费。不会上传录音或笔记。")
+        GlassButton(if (checking) "正在检测…" else "检测连接",{
+            checking=true
+            result=emptyList()
+            scope.launch {
+                try {
+                    result=withContext(Dispatchers.IO) { ConnectionCheck.run(context,settings) }
+                } finally { checking=false }
+            }
+        },enabled=!checking)
+        result.forEach { Hint(it) }
+    }
+}
+
+@Composable
+private fun TermEditor(settings:Settings) {
+    val scope=rememberCoroutineScope()
+    var from by remember { mutableStateOf("") }
+    var to by remember { mutableStateOf("") }
+    var words by remember { mutableStateOf(emptyMap<String,String>()) }
+    var busy by remember { mutableStateOf(true) }
+    var message by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        words=withContext(Dispatchers.IO) { settings.terms() }
+        busy=false
+    }
+    fun save(updated: Map<String,String>) {
+        busy=true
+        scope.launch {
+            if (withContext(Dispatchers.IO) { settings.saveTerms(updated) }) {
+                words=updated
+                from=""
+                to=""
+                message="已保存到本机"
+            } else message="保存失败，最多支持 100 条。"
+            busy=false
+        }
+    }
+    Hint("例如把「迪普西克」纠正为 DeepSeek。仅在本机加密保存。")
+    OutlinedTextField(from,{ from=it.take(24) }, Modifier.fillMaxWidth(),singleLine=true,label={ Text("听到的词") })
+    OutlinedTextField(to,{ to=it.take(32) }, Modifier.fillMaxWidth(),singleLine=true,label={ Text("正确的英文名") })
+    GlassButton("保存读法",{ save(words+(from.trim() to to.trim())) },
+        enabled=!busy && Terms.rule(from.trim(),to.trim()))
+    if (message.isNotEmpty()) Hint(message)
+    words.forEach { (heard,correct) ->
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Text("$heard → $correct",Modifier.weight(1f))
+            TextButton(onClick={ save(words-heard) }, enabled=!busy) { Text("移除") }
+        }
     }
 }

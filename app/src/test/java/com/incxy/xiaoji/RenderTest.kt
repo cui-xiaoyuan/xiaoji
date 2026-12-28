@@ -139,6 +139,19 @@ class RenderTest {
             reply = "备用钥匙在玄关第二个抽屉。".repeat(8)),notes,true,{},{},{},{})
     }
 
+    @Test fun interrupting() = render("interrupting") {
+        AssistantScreen(AssistantSnapshot(phase=Phase.SPEAKING,userText="介绍一下薄荷怎么养",
+            reply="薄荷喜欢阳光，盆土表面干了再浇水。可以定期修剪，促进新枝生长。"),
+            notes,true,{},{},{},{})
+    }
+
+    @Test fun conversationSettings() = render("conversation") {
+        val settings = Settings(androidx.compose.ui.platform.LocalContext.current)
+        Page("设置",{}) {
+            VoicePreferences(settings, AssistantSnapshot(echo="系统回声消除已启用"))
+        }
+    }
+
     private fun render(name: String, screen: @androidx.compose.runtime.Composable () -> Unit) {
         val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup().get()
         activity.setContent { XiaojiTheme { screen() } }

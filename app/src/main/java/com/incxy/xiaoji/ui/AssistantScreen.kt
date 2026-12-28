@@ -29,6 +29,7 @@ internal fun AssistantScreen(
 ) {
     val phase = snapshot.phase
     val idle = phase == Phase.IDLE
+    val answering = phase == Phase.SPEAKING || phase == Phase.THINKING
     val scroll = rememberScrollState()
     LaunchedEffect(snapshot.wakeAt) { if (snapshot.wakeAt != 0L) scroll.scrollTo(0) }
     BoxWithConstraints(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
@@ -94,8 +95,8 @@ internal fun AssistantScreen(
             if (snapshot.reply.isNotBlank() && snapshot.reply != snapshot.userText) {
                 Spacer(Modifier.height(16.dp))
                 Text(snapshot.reply, Modifier.fillMaxWidth().glass().padding(20.dp),
-                    fontSize = 21.sp, lineHeight = 32.sp)
-                if (snapshot.source.isNotBlank()) Text("来源 · "+snapshot.source,
+                    fontSize = 21.sp, lineHeight = 32.sp, maxLines=if (answering) 4 else Int.MAX_VALUE, overflow=TextOverflow.Ellipsis)
+                if (!answering && snapshot.source.isNotBlank()) Text("来源 · "+snapshot.source,
                     Modifier.padding(top=10.dp),fontSize=13.sp,color=XiaojiColors.Teal)
             }
             BlueWhale(phase, snapshot.level, Modifier.padding(top = if (spacious) 14.dp else 4.dp)
@@ -106,12 +107,13 @@ internal fun AssistantScreen(
                     !hasMic -> "去授权"
                     phase == Phase.OFF -> "启动语音"
                     phase == Phase.ERROR -> "检查设置"
+                    answering -> "停止回答"
                     idle -> "点击说话"
                     else -> "请稍候"
                 }
                 if (phase == Phase.LISTENING && hasMic) ListeningMeter(snapshot.level)
                 else GlassButton(action, if (phase == Phase.ERROR) onSettings else onMic, primary = true,
-                    enabled = idle || !hasMic || phase == Phase.OFF || phase == Phase.ERROR,
+                    enabled = answering || idle || !hasMic || phase == Phase.OFF || phase == Phase.ERROR,
                     icon = Glyph.Voice, large = true)
                 RoundButton(Glyph.Write,"打字记录",62,onWrite)
             }

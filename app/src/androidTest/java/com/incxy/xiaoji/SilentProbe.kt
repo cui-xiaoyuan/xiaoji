@@ -6,18 +6,47 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** Offline fixtures only. Never launches an Activity, service, recorder, TTS or media player. */
+/** Offline by default. A separate public-network-examples mode requires explicit invocation. Never launches an Activity, service, recorder, TTS or media player. */
 class SilentProbe : Instrumentation() {
+    private var checkPublicExamples=false
     private var mirrorOnly=false
     private var recallOnly=false
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        checkPublicExamples=arguments?.getString("mode")=="public-network-examples"
         recallOnly=arguments?.getString("mode")=="recall"
         mirrorOnly=arguments?.getString("mode")=="memory"
         start()
     }
 
     override fun onStart() {
+        if (checkPublicExamples) {
+            // Separate opt-in, billable live check. No microphone, no access to notes.
+            val settings=Settings(targetContext)
+            val result=Bundle()
+            val checks=ConnectionCheck.run(targetContext,settings)
+            result.putString("model",checks.firstOrNull { it.startsWith("模型") }?.substringAfterLast(" · "))
+            result.putString("search",checks.firstOrNull { it.startsWith("网页搜索") }?.substringAfterLast(" · "))
+            val fixture=File(targetContext.cacheDir,"synthetic-english-30.pcm")
+            if (fixture.isFile && settings.hybrid && settings.baseUrl=="https://api.deepseek.com") {
+                val b=ByteBuffer.wrap(fixture.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+                val pcm=FloatArray(b.remaining()/2) { b.short / 32768f }
+                val engine=VoiceEngine(targetContext)
+                try {
+                    engine.loadAsr()
+                    val local=engine.recognize(pcm)
+                    result.putBoolean("local_name",Terms.correct(local).contains("DeepSeek"))
+                    result.putBoolean("review_eligible",Terms.review(local,true))
+                } finally { engine.release() }
+                val cloud=runCatching {
+                    val answer=CloudSpeech.recognize(settings.apiKey,pcm,0,TurnRequests())
+                    if (Recall.clean(answer).contains("deepseek")) "name_ok" else "transcribed_name_missed"
+                }.getOrElse(::networkFailure)
+                result.putString("asr",cloud)
+            }
+            finish(-1,result)
+            return
+        }
         if (mirrorOnly || recallOnly) {
             val summary=if(recallOnly) RecallProbe.run(targetContext) else MemoryProbe.run(targetContext)
             finish(if (summary.getBoolean("success")) -1 else 0,summary)

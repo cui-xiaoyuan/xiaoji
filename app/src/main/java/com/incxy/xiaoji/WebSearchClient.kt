@@ -41,20 +41,22 @@ object WebSearchClient {
         apiKey: String,
         baseUrl: String,
         query: String,
-        count: Int = 3
+        count: Int = 3,
+        requests: TurnRequests = TurnRequests(),
+        fresh: Boolean = false
     ): List<Result> {
         if (apiKey.isBlank() || query.isBlank()) return emptyList()
 
-        val key = query.trim()
+        val key = baseUrl + "|" + query.trim()
         val ttl = if (weatherRegex.containsMatchIn(key)) WEATHER_TTL_MS else CACHE_TTL_MS
         synchronized(cache) {
             val hit = cache[key]
-            if (hit != null && System.currentTimeMillis() - hit.at < ttl) {
+            if (!fresh && hit != null && System.currentTimeMillis() - hit.at < ttl) {
                 return hit.results
             }
         }
 
-        val results = runCatching { request(apiKey, baseUrl, query, count) }.getOrDefault(emptyList())
+        val results = request(apiKey, baseUrl, query, count, requests)
         if (results.isNotEmpty()) {
             synchronized(cache) { cache[key] = CacheEntry(System.currentTimeMillis(), results) }
         }
@@ -65,10 +67,11 @@ object WebSearchClient {
         apiKey: String,
         baseUrl: String,
         query: String,
-        count: Int
+        count: Int, requests: TurnRequests
     ): List<Result> {
         val url = URL("$baseUrl/v1/tools/search")
         val conn = (url.openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = false
             requestMethod = "POST"
             connectTimeout = 3_000
             readTimeout = 5_000
@@ -85,6 +88,7 @@ object WebSearchClient {
             put("need_content", false)
         }
 
+        requests.attach(conn)
         try {
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload.toString()) }
             val code = conn.responseCode
@@ -94,15 +98,15 @@ object WebSearchClient {
             }.orEmpty()
 
             if (code !in 200..299) {
-                throw IllegalStateException("搜索 HTTP $code：${body.take(200)}")
+                throw AiClient.IOExceptionWithCode(code, "")
             }
 
-            val results = JSONObject(body).optJSONArray("results") ?: return emptyList()
+            val results = JSONObject(body).getJSONArray("results")
             return buildList {
                 for (i in 0 until results.length()) {
                     val item = results.optJSONObject(i) ?: continue
                     val title = item.optString("title").trim()
-                    val summary = item.optString("summary").trim()
+                    val summary = item.optString("summary").trim().ifBlank { item.optString("snippet").trim() }
                     if (title.isBlank() || summary.isBlank()) continue
                     add(
                         Result(
@@ -115,6 +119,7 @@ object WebSearchClient {
                 }
             }
         } finally {
+            requests.detach(conn)
             conn.disconnect()
         }
     }

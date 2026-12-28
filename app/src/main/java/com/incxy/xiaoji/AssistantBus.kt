@@ -30,6 +30,7 @@ data class AssistantSnapshot(
     /** 本轮各阶段耗时，例如「识别 320ms · 首字 780ms · 出声 1050ms」 */
     val continuing: Boolean = false,
     val source: String = "",
+    val echo: String = "尚未启动",
     val timing: String = ""
 )
 

@@ -33,6 +33,27 @@ class Settings(context: Context) {
         get() = runCatching { sp.getBoolean("reminder_voice",false) }.getOrDefault(false)
         set(value) = sp.edit().putBoolean("reminder_voice",value).apply()
 
+    var hybrid: Boolean
+        get() = sp.getBoolean("cloud_review", false)
+        set(value) = sp.edit().putBoolean("cloud_review",value).apply()
+
+    var bargeIn: Boolean
+        get() = sp.getBoolean("barge_in", true)
+        set(value) = sp.edit().putBoolean("barge_in",value).apply()
+
+    private val cipher = DeviceCipher("xiaoji.terms.v1")
+    fun terms():Map<String,String> = runCatching {
+        val value = sp.getString("terms_v1",null) ?: return emptyMap()
+        val json = org.json.JSONObject(cipher.open(android.util.Base64.decode(value,0)).decodeToString())
+        json.keys().asSequence().associateWith { json.getString(it) }
+    }.getOrDefault(emptyMap())
+
+    fun saveTerms(terms:Map<String,String>):Boolean = runCatching {
+        require(terms.size<=100 && terms.all { Terms.rule(it.key,it.value) })
+        val bytes = cipher.seal(org.json.JSONObject(terms).toString().encodeToByteArray())
+        sp.edit().putString("terms_v1",android.util.Base64.encodeToString(bytes,2)).commit()
+    }.getOrDefault(false)
+
     var followUp: Boolean
         get() = sp.getBoolean("follow_up", true)
         set(value) = sp.edit().putBoolean("follow_up", value).apply()
@@ -50,7 +71,11 @@ class Settings(context: Context) {
         set(value) = sp.edit().putString("base_url", value.trim().trimEnd('/')).apply()
 
     var model: String
-        get() = sp.getString("model", "deepseek-chat") ?: "deepseek-chat"
+        get() {
+            val name = sp.getString("model", "").orEmpty().trim()
+            return if (baseUrl == "https://api.deepseek.com" && name in setOf("", "deepseek-chat"))
+                "deepseek-flash" else name.ifBlank { "deepseek-chat" }
+        }
         set(value) = sp.edit().putString("model", value.trim()).apply()
 
     /** 是否把整理结果念出来 */

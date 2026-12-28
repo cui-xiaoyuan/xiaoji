@@ -20,8 +20,9 @@ internal object ListeningPolicy {
         val text = transcript.orEmpty().filter { it.isLetterOrDigit() }
         return when {
             text.isEmpty() -> pendingPauseMs
-            incomplete.containsMatchIn(text) -> 1350L
+            incomplete.containsMatchIn(text) -> 1800L
             WakeDialogue.nameOnly(text) -> 380L
+            EventRecall.explicit(text) -> 1250L
             segments > 1 || voiceMs >= 3000 -> 900L
             complete.containsMatchIn(text) -> 420L
             else -> 700L

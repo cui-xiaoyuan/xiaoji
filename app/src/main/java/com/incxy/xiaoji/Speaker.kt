@@ -50,6 +50,10 @@ class Speaker(context: Context) {
     private var seq = 0
 
     // 流式播报状态
+    private var streamOwner = 0L
+    private val spokenChunks = java.util.concurrent.ConcurrentHashMap<String,String>()
+    @Volatile var audible = ""
+        private set
     private var streamActive = false
     private var streamHasQueued = false
     private var streamSkipped = false
@@ -178,7 +182,9 @@ class Speaker(context: Context) {
 
         engine.setSpeechRate(rate)
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(utteranceId: String?) = Unit
+            override fun onStart(utteranceId: String?) {
+                if (utteranceId!=null) spokenChunks[utteranceId]?.let { audible=it }
+            }
             override fun onDone(utteranceId: String?) = finish(utteranceId)
             override fun onError(utteranceId: String?) = finish(utteranceId)
             @Deprecated("Deprecated in Java")
@@ -206,11 +212,11 @@ class Speaker(context: Context) {
      */
     fun speak(text: String, allowed: () -> Boolean, onDone: (() -> Unit)? = null) {
         main.post {
-            resetStreamLocked()
             if (released || !allowed() || text.isBlank()) {
                 onDone?.invoke()
                 return@post
             }
+            resetStreamLocked()
             if (!ready) {
                 status = if (starting) "语音引擎正在初始化" else "语音引擎不可用"
                 Log.w(TAG, "TTS 未就绪，等待初始化：$status")
@@ -225,9 +231,11 @@ class Speaker(context: Context) {
     // ---------- 流式播报 ----------
 
     /** 开始一段流式回答；onFirstAudio 在第一句真正开始合成时回调 */
-    fun beginStream(allowed: () -> Boolean, onFirstAudio: (() -> Unit)? = null) {
+    fun beginStream(allowed: () -> Boolean, owner:Long=0, onFirstAudio: (() -> Unit)? = null) {
         main.post {
+            if (released || !allowed()) return@post
             resetStreamLocked()
+            streamOwner = owner
             streamActive = true
             streamAllowed = allowed
             streamFirstAudio = onFirstAudio
@@ -235,8 +243,9 @@ class Speaker(context: Context) {
     }
 
     /** 追加一段文字，内部按标点自动切句并排队播放 */
-    fun streamAppend(text: String) {
+    fun streamAppend(text: String, owner:Long=0) {
         main.post {
+            if (streamOwner!=owner) return@post
             if (released || !streamActive || !streamAllowed()) return@post
             if (text.isBlank()) return@post
             streamFullText.append(text)
@@ -246,8 +255,9 @@ class Speaker(context: Context) {
     }
 
     /** 流结束：把剩下的半句播掉，最后一句播完后回调 onDone */
-    fun streamEnd(onDone: () -> Unit) {
+    fun streamEnd(owner:Long=0, onDone: () -> Unit) {
         main.post {
+            if (streamOwner!=owner) { onDone(); return@post }
             if (released || !streamActive || !streamAllowed()) {
                 resetStreamLocked()
                 onDone()
@@ -282,7 +292,10 @@ class Speaker(context: Context) {
     }
 
     /** 用户打断：停止播报并清空回调，避免旧回答继续出声或触发旧流程 */
-    fun stop() { main.post { clearAudio(false) } }
+    fun stop() {
+        if (Looper.myLooper()==Looper.getMainLooper()) clearAudio(false)
+        else main.post { clearAudio(false) }
+    }
 
     // Quiet hours interrupt audio only. Complete waiting callbacks so the service can return to idle.
     fun silence() = clearAudio(true)
@@ -295,6 +308,8 @@ class Speaker(context: Context) {
         currentDone = null
         currentId = ""
         resetStreamLocked()
+        spokenChunks.clear()
+        audible=""
         runCatching { tts?.stop() }
         if (complete) callbacks.forEach { it() }
     }
@@ -348,6 +363,7 @@ class Speaker(context: Context) {
         val id = "xiaoji-s-${seq++}"
         val mode = TextToSpeech.QUEUE_ADD
         if (released || !streamAllowed()) return
+        spokenChunks[id] = clean
         val result = tts?.speak(clean, mode, null, id) ?: TextToSpeech.ERROR
         if (result == TextToSpeech.SUCCESS) {
             streamLastId = id
@@ -409,6 +425,8 @@ class Speaker(context: Context) {
         currentId = id
         currentDone = onDone
         engine.setSpeechRate(rate)
+        spokenChunks.clear()
+        spokenChunks[id] = text
         val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
         Log.i(TAG, "speak($id) 返回=$result")
         if (result != TextToSpeech.SUCCESS) {
@@ -423,6 +441,7 @@ class Speaker(context: Context) {
             main.post { finish(utteranceId) }
             return
         }
+        if (spokenChunks.remove(utteranceId)==audible) audible=""
         if (streamActive && utteranceId.startsWith("xiaoji-s-")) {
             streamDoneIds.add(utteranceId)
             if (utteranceId == streamLastId) {
@@ -449,7 +468,9 @@ class Speaker(context: Context) {
         pendingTimeout = null
         main.post {
             resetStreamLocked()
-            runCatching { tts?.stop() }
+            spokenChunks.clear()
+        audible=""
+        runCatching { tts?.stop() }
             runCatching { tts?.shutdown() }
             tts = null
             ready = false
