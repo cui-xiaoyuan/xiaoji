@@ -186,16 +186,8 @@ class VoiceEngine(private val context: Context) {
         }
     }
 
-    /** Retry a wider window only when the initial transcript missed the first syllable. */
-    internal fun verifyWake(audio: FloatArray, observed:(String)->Unit = {}): String? {
-        val start = (audio.size - SAMPLE_RATE * 1850 / 1000).coerceAtLeast(0)
-        val padded = audio.copyOf(audio.size + SAMPLE_RATE / 5)
-        val recent = recognize(if (start == 0) padded else padded.copyOfRange(start, padded.size))
-        observed(recent)
-        if (WakeDialogue.verified(recent)) return recent
-        if (start == 0) return null
-        return recognize(padded).also(observed).takeIf(WakeDialogue::verified)
-    }
+    internal fun verifyWake(audio: FloatArray, observed:(String)->Unit = {}): String? =
+        WakeVerifier.verify(audio, ::recognize, observed)
 
     fun loadAsr() {
         synchronized(asrLock) {

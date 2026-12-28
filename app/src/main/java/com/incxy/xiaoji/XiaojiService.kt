@@ -51,7 +51,6 @@ class XiaojiService : Service() {
         private const val NOTIF_ID = 1001
         private const val ALERT_NOTIF_ID = 1002
 
-        private const val SILENCE_END_MS = 550L      // 说完后静音多久算结束
         private const val SPECULATIVE_SILENCE_MS = 220L // 刚一停顿就先把尾段送去识别
         private const val LISTEN_TIMEOUT_MS = 8000L   // 唤醒后一直没开口算超时
         private const val MAX_UTTERANCE_MS = 25_000L
@@ -59,7 +58,7 @@ class XiaojiService : Service() {
 
         private const val WAKE_BUFFER_SECONDS = 2.7f   // 待命时在内存保留最近 2.7 秒
         private const val WAKE_VERIFY_MS = 2700L       // 保留慢速唤醒的首音节
-        private const val WAKE_REJECT_COOLDOWN_MS = 900L
+        private const val WAKE_REJECT_COOLDOWN_MS = ListeningPolicy.retryMs
         private const val WAKE_PREROLL_MS = 1000L       // 唤醒检测有延迟，回头补一小段
         private const val INTERJECT_PREROLL_MS = 250L  // 打断播报时短一点，避开 TTS 尾音
         private const val MIN_VOICE_MS = 150L          // 至少听到一点人声才允许端点，防 TTS 尾音误判
@@ -96,7 +95,7 @@ class XiaojiService : Service() {
         var wakePrefix: FloatArray? = null
         @Volatile var acknowledged = false
         @Volatile var manual = false
-        @Volatile var acknowledging = false
+        var onset = SpeechOnset()
         var readAnswer = false
         var followUp = false
         var group:String?=null
@@ -116,6 +115,7 @@ class XiaojiService : Service() {
         var firstAudioAt = 0L
         val segLock = Any()
         val segTexts = ArrayList<Pair<Long, String>>()
+        @Volatile var pauseMs = ListeningPolicy.pendingPauseMs
         var segFailures = 0
         var lastSegEnd = 0L
         @Volatile var specJob: SpecJob? = null
@@ -344,8 +344,8 @@ class XiaojiService : Service() {
         audioRecord = rec
 
         recordThread = Thread {
-            // 50ms 一片：唤醒词判定更跟手
-            val buffer = ShortArray(800)
+            // Keep microphone reads short even while waiting for a repeated wake.
+            val buffer = ShortArray(VoiceEngine.SAMPLE_RATE * ListeningPolicy.chunkMs / 1000)
             while (running) {
                 val read = audioRecord?.read(buffer, 0, buffer.size) ?: 0
                 if (read > 0) {
@@ -367,22 +367,13 @@ class XiaojiService : Service() {
     }
 
     private fun onAudioChunk(samples: FloatArray) {
-        when (mode) {
-            Mode.IDLE -> {
-                pushWakeAudio(samples)
-                if (SystemClock.elapsedRealtime() < kwsCooldownUntil) return
-                val keyword = engine.feedForWake(samples) ?: return
-                beginTurn(keyword, interject = false)
-            }
-            Mode.LISTENING -> handleListening(samples)
-            Mode.THINKING, Mode.SPEAKING -> {
-                // 处理/播报期间继续听唤醒词，随时可以打断
-                pushWakeAudio(samples)
-                if (SystemClock.elapsedRealtime() < kwsCooldownUntil) return
-                val keyword = engine.feedForWake(samples) ?: return
-                beginTurn(keyword, interject = true)
-            }
-        }
+        val state = mode
+        if (state == Mode.LISTENING) return handleListening(samples)
+        pushWakeAudio(samples)
+        val keyword = ListeningPolicy.detect(SystemClock.elapsedRealtime(), kwsCooldownUntil) {
+            engine.feedForWake(samples)
+        } ?: return
+        if (mode == state) beginTurn(keyword, interject = state != Mode.IDLE)
     }
 
     /**
@@ -442,30 +433,21 @@ class XiaojiService : Service() {
         updateNotification("大肥鱼在听")
     }
 
-    // Never feed our own acknowledgement back through ASR. Continue the same turn once.
+    // A brief non-speech cue keeps the microphone live even when the user talks over it.
     private fun acknowledge(turn: Turn) {
         if (!isCurrent(turn) || currentTurn !== turn || turn.acknowledged || turn.manual) return
         turn.trace?.step("等待唤醒后的指令")
-        turn.acknowledging = true
         turn.acknowledged = true
-        turn.wakePrefix = null
-        mode = Mode.LISTENING
+        if (mode == Mode.THINKING) {
+            // Only a completed, wake-only transcript needs a fresh buffer.
+            turn.wakePrefix = null
+            startListening(turn, FloatArray(0))
+        }
         AssistantBus.update { it.copy(phase = Phase.LISTENING, hint = "我在，等你说", level = 0f) }
         main.post {
-            if (!isCurrent(turn)) return@post
-            val resume = Runnable {
-                if (turn.acknowledging && currentTurn === turn && isCurrent(turn)) {
-                    startListening(turn, FloatArray(0))
-                    turn.acknowledging = false
-                }
+            if (mode == Mode.LISTENING && canPlay(turn)) {
+                runCatching { tone?.startTone(ToneGenerator.TONE_PROP_BEEP, 55) }
             }
-            if (canPlay(turn) && speaker.isReady) {
-                main.postDelayed(resume, 1800)
-                speaker.speak("我在", { canPlay(turn) && turn.acknowledging }) {
-                    main.removeCallbacks(resume)
-                    main.postDelayed(resume, 90)
-                }
-            } else resume.run()
         }
     }
 
@@ -481,9 +463,11 @@ class XiaojiService : Service() {
         collectedSamples = preRoll.size
         synchronized(turn.segLock) {
             turn.segTexts.clear()
+            turn.pauseMs = ListeningPolicy.pendingPauseMs
             turn.segFailures = 0
             turn.lastSegEnd = 0L
         }
+        turn.onset = SpeechOnset()
         turn.specJob = null
         turn.specArmed = true
         speechStarted = false
@@ -513,18 +497,11 @@ class XiaojiService : Service() {
 
     private fun handleListening(samples: FloatArray) {
         val turn = currentTurn ?: return
-        if (!isCurrent(turn) || turn.acknowledging) return
+        if (!isCurrent(turn)) return
         if (!turn.confirmed && SystemClock.elapsedRealtime() - turn.createdAt > 4000L) {
             main.post { if (isCurrent(turn) && !turn.confirmed) abortUnverified(turn) }
             return
         }
-        if (WakeDialogue.shouldAcknowledge(turn.manual,turn.confirmed,turn.acknowledged,
-                turn.heardQuestion || voiceMs >= MIN_VOICE_MS || freshVoice && SystemClock.elapsedRealtime() - lastVoiceAt < 280,
-                SystemClock.elapsedRealtime() - listenStartAt)) {
-            acknowledge(turn)
-            return
-        }
-
         val frame = engine.feedVad(samples)
         handleSegments(turn, frame, allowSubmit = true)
 
@@ -534,6 +511,7 @@ class XiaojiService : Service() {
             freshVoice = true
             lastVoiceAt = now
             voiceMs += samples.size * 1000L / VoiceEngine.SAMPLE_RATE
+            turn.pauseMs = ListeningPolicy.pendingPauseMs
             turn.specArmed = true
         }
 
@@ -546,6 +524,14 @@ class XiaojiService : Service() {
             }
         }
         updateLevel(samples)
+        val rising = turn.onset.hold(samples, now)
+        val silenceMs = now - lastVoiceAt
+        if (WakeDialogue.shouldAcknowledge(turn.manual, turn.confirmed, turn.acknowledged,
+                turn.heardQuestion || voiceMs >= MIN_VOICE_MS || freshVoice && silenceMs < 280 ||
+                    rising && now - listenStartAt < 700,
+                now - listenStartAt)) {
+            acknowledge(turn)
+        }
 
         // 刚停顿的一瞬间先把尾段送去识别，端点判定结束时大概率已经出结果
         if (freshVoice && speechStarted && !frame.hasVoice) {
@@ -557,9 +543,12 @@ class XiaojiService : Service() {
         }
 
         if (!turn.confirmed) return
+        val pause = turn.pauseMs
         val shouldEnd = when {
-            (turn.heardQuestion || freshVoice && voiceMs >= MIN_VOICE_MS) && now - lastVoiceAt > SILENCE_END_MS -> true
-            voiceMs < MIN_VOICE_MS && now - listenStartAt > LISTEN_TIMEOUT_MS -> true
+            (turn.heardQuestion || freshVoice && voiceMs >= MIN_VOICE_MS) &&
+                silenceMs >= pause && (!rising || silenceMs >= pause + 300) -> true
+            voiceMs < MIN_VOICE_MS && now - listenStartAt > LISTEN_TIMEOUT_MS &&
+                !frame.hasVoice && (!rising || now - listenStartAt > LISTEN_TIMEOUT_MS + 300) -> true
             collectedSamples >= MAX_UTTERANCE_MS * VoiceEngine.SAMPLE_RATE / 1000 -> true
             else -> false
         }
@@ -588,6 +577,7 @@ class XiaojiService : Service() {
                 continue
             }
             val samples = segment.samples.copyOf()
+            val voiced = voiceMs
             asrExecutor.execute {
                 val text = runCatching { engine.recognize(samples) }.getOrNull()
                 synchronized(turn.segLock) {
@@ -595,6 +585,9 @@ class XiaojiService : Service() {
                         turn.segFailures++
                     } else {
                         turn.segTexts.add(start to text)
+                        if (isCurrent(turn) && turn.lastSegEnd == end && voiceMs == voiced) {
+                            turn.pauseMs = ListeningPolicy.endPauseMs(text, voiced, turn.segTexts.size)
+                        }
                     }
                 }
             }

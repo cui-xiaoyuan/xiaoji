@@ -34,6 +34,7 @@ class SilentProbe : Instrumentation() {
             engine.loadAsr()
             for (adaptive in listOf(false,true)) {
                 engine.loadKws(.15f,adaptive)
+                val chunk = if (adaptive) VoiceEngine.SAMPLE_RATE * ListeningPolicy.chunkMs / 1000 else 800
                 val summary = mutableListOf<String>()
                 var questions = 0
                 val exceptions = mutableListOf<String>()
@@ -43,8 +44,8 @@ class SilentProbe : Instrumentation() {
                     val samples = FloatArray(b.remaining()/2) { b.short / 32768f }
                     engine.resetKws()
                     var state = "-"
-                    for (start in samples.indices step 800) {
-                        val stop = minOf(samples.size,start+800)
+                    for (start in samples.indices step chunk) {
+                        val stop = minOf(samples.size,start+chunk)
                         if (engine.feedForWake(samples.copyOfRange(start,stop)) == null) continue
                         val from = maxOf(0,stop - (if (adaptive) 43200 else 19200))
                         val buf = samples.copyOfRange(from,stop)

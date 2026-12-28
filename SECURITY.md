@@ -14,7 +14,7 @@
 
 ## 验证发布包
 
-使用 Android SDK Build Tools 中的 `apksigner verify --print-certs 文件名.apk` 检查签名。2.9 公开版的签名证书 SHA-256 为
+使用 Android SDK Build Tools 中的 `apksigner verify --print-certs 文件名.apk` 检查签名。2.9 和 2.9.1 公开版的签名证书 SHA-256 为
 
 ```text
 ed094457a723089812757c554d877d93e6cc68017c832427d7bb92387ae82ff9

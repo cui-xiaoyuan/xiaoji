@@ -16,7 +16,7 @@ adb devices
 3. 执行安装命令。把第二个参数换成下载的 APK 的实际路径，已经安装同一签名版本时可重复执行。
 
 ```bash
-bash deploy.sh "$HOME/Downloads/xiaoji-2.9-insights-arm64-v8a.apk"
+bash deploy.sh "$HOME/Downloads/xiaoji-2.9.1-wake-arm64-v8a.apk"
 ```
 
 4. 脚本使用 `adb install -r`，再将模型放进 `/sdcard/Android/data/com.incxy.xiaoji.community/files/models/`。完成后手动打开小记，在设置的「本机模型文件」查看路径，允许麦克风和所需权限。离开调试环境后可关闭 USB 调试。
@@ -41,6 +41,10 @@ bash deploy.sh
 ```
 
 无参数的 deploy.sh 使用本地调试 APK。自行构建的调试包与正式发布包签名不同，不能直接互相覆盖。如需同时调试，请使用另一部测试设备。执行 `./gradlew :app:assembleRelease` 生成未签名 APK，发布者须另用自己的密钥签名。
+
+## 验证唤醒和收音
+
+使用原有模型，先在设置里保留「唤醒复核」。在非安静时段单独喊「大肥鱼」，等短提示音时就可以开口。也可以直接连说「大肥鱼，帮我记一下测试杯在书架上」。在「帮我记一下」后短暂停顿再继续，检查最近记录是否保留了后半句。实际记事会保存内容，建议使用独立测试环境。
 
 ## 排错
 

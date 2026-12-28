@@ -10,6 +10,7 @@ class WakeDialogueTest {
             WakeDialogue.shouldAcknowledge(manual,confirmed,said,speech,ms)
         assertTrue(cue())
         assertFalse(cue(ms=350))
+        assertTrue("confirmed quiet wake should respond by 400 ms", cue(ms=400))
         assertFalse(cue(confirmed=false))
         assertFalse(cue(manual=true))
         assertFalse(cue(said=true))
@@ -17,6 +18,10 @@ class WakeDialogueTest {
     }
 
     @Test fun homophonesAndPunctuation() {
+        assertTrue(WakeDialogue.verified("大肥与我是。"))
+        assertEquals("记一下", WakeDialogue.strip("大肥与，记一下"))
+        assertFalse(WakeDialogue.verified("肥与瘦"))
+        assertEquals("肥与瘦", WakeDialogue.strip("肥与瘦"))
         for (input in listOf("大肥鱼","大飞鱼","达肥余","大肥雨","大，肥，鱼")) {
             assertTrue(WakeDialogue.verified(input))
             assertTrue(WakeDialogue.nameOnly(input))
