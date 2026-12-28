@@ -1,0 +1,64 @@
+<div align="center">
+  <h1>小记 · Xiaoji</h1>
+  <p><strong>用一句话记下生活，再用自己的话找回来。</strong></p>
+  <p>Android 8.0+　·　ARM64　·　Kotlin / Jetpack Compose　·　中文语音</p>
+  <p><a href="https://github.com/cui-xiaoyuan/xiaoji/releases/latest">下载 APK</a>　·　<a href="#安装与体验">安装步骤</a>　·　<a href="docs/SETUP.md">语音模型与构建</a>　·　<a href="memory/README.md">自托管服务</a>　·　<a href="SECURITY.md">隐私与安全</a></p>
+</div>
+
+> “大肥鱼，帮我记一下，备用钥匙放在玄关第二个抽屉。”
+>
+> “大肥鱼，备用钥匙放哪儿了？”
+
+小记把语音记事、查找和提醒放在同一部手机上。配置语音模型后，唤醒、端点检测和语音转文字在手机上运行。没有 AI 密钥时仍可记录原话。要使用云端整理、问答或自托管同步，请先阅读[数据流说明](SECURITY.md)。
+
+| 说话或打字记录 | 按关键词查记忆 | 管理提醒和待办 |
+|:---:|:---:|:---:|
+| ![首页的蓝鲸、提醒和最近记录](docs/screenshots/reminders-home.png) | ![查找备用钥匙，显示答案和两条依据](docs/screenshots/recall.png) | ![给薄荷浇水的重复提醒和待办](docs/screenshots/reminders.png) |
+| **边走边补购物清单** | **查看周报和依据** | **核对唤醒历史** |
+| ![勾选已买的牛奶，继续添加物品](docs/screenshots/shopping.png) | ![周报中的训练、睡眠和饮食摘要](docs/screenshots/insights.png) | ![对照识别原文、处理过程和回复](docs/screenshots/wake-log.png) |
+
+以上界面由 Compose 测试使用虚构数据生成。完整的跨记录报告和部分查询需要先准备自己的记忆库。
+
+## 可以怎么用
+
+| 想做什么 | 试着说 |
+| --- | --- |
+| 随手记事 | 记一下，今天给薄荷浇水了 |
+| 查找和追问 | 我什么时候浇的花？那上一次呢？ |
+| 添加提醒 | 十分钟后提醒我喝水。每周五上午九点提醒我开会 |
+| 连续记录 | 新建购物清单。加上牛奶、面包。买到了牛奶。结束任务 |
+| 修改内容 | 刚才说错了……。补充一下……。撤销刚才那次修改 |
+| 回顾记录 | 总结一下我这周的情况 |
+
+支持购物、训练和分段日记。可在首页进入「提醒与待办」「连续任务」「分析与画像」或「唤醒历史」。默认安静时段为 22:00 至次日 07:00。**安静时段仍可唤醒和记录**，不等同于关闭麦克风。
+
+## 安装与体验
+
+1. 在 [Releases](https://github.com/cui-xiaoyuan/xiaoji/releases/latest) 下载签名 APK 和校验文件。需要 Android 8.0 或以上的 ARM64 真机。公开版包名为 `com.incxy.xiaoji.community`，数据与其他包名的应用隔离。
+2. **先体验文字功能**。安装后可直接手动记事、管理清单和待办。提醒请允许通知，精确定时还取决于系统授权和后台策略。
+3. **要语音唤醒，请另装模型**。按[模型部署指南](docs/SETUP.md#给手机安装语音模型)使用电脑和 USB 复制约 257 MiB 的文件。打开小记，允许麦克风，按需开启悬浮窗。说「大肥鱼」后可接着说内容。
+4. **可选配置**。需要 AI 时，在设置的 DeepSeek 区域填写模型名称和自己的 API 密钥。公开 APK 默认没有绑定任何记忆服务器。需要同步时请查看[自托管与设备绑定](memory/README.md)，现有绑定工具需要自行构建调试版。
+
+> 切换 APK 签名或卸载应用可能导致本机记录丢失。升级前先确认包名、签名及备份。请勿把小记作为重要事项的唯一提醒方式。
+
+## 从源码运行
+
+准备 JDK 17、Android SDK 35 和 Python 3.11+。仓库包含 Gradle 8.9 Wrapper、Android 工程以及构建引用的本地 AAR、JAR 与 ARM64 原生库。
+
+```bash
+git clone https://github.com/cui-xiaoyuan/xiaoji.git
+cd xiaoji
+./gradlew :app:assembleDebug :app:testDebugUnitTest
+(cd memory && python3 -B -m unittest discover && python3 -B -c 'import test_voice; test_voice.test_append_and_retry()')
+```
+
+调试包生成在 `app/build/outputs/apk/debug/app-debug.apk`。仅编译和运行以上测试不需要接入手机、下载模型或提供真实账号。
+
+| 路径 | 内容 |
+| --- | --- |
+| [app/src/main](app/src/main) | Compose 界面、语音引擎、提醒、记事、离线查询与分析 |
+| [app/src/test](app/src/test) · [app/src/androidTest](app/src/androidTest) | 本地单元测试、演示截图和设备探针 |
+| [memory](memory) | 可选 Python 服务、SQLite 表结构、网关、备份和部署模板 |
+| [tools](tools) · [deploy.sh](deploy.sh) | 模型下载与校验、合成测试音频以及安装脚本 |
+
+[版本记录](CHANGELOG.md) · [第三方组件及许可证](docs/THIRD_PARTY.md) · [构建与排错](docs/SETUP.md)
