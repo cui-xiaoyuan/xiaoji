@@ -44,9 +44,6 @@ class RenderTest {
     fun reviewSmall() = render("portrait-review-small") {
         InsightPanel(Settings(androidx.compose.ui.platform.LocalContext.current),{},Insights.portrait(sample),"画像",reviewExample.reversed())
     }
-    @Test fun reviewHome() = render("portrait-review-home") {
-        AssistantScreen(AssistantSnapshot(phase = Phase.IDLE),notes,true,{},{},{},{},reviewCount=2)
-    }
     @Test fun insightPage() = render("insights") {
         InsightPanel(Settings(androidx.compose.ui.platform.LocalContext.current),{},
             Insights.report(sample,Dates(today.minusDays(today.dayOfWeek.value-1L),today)))
@@ -85,9 +82,6 @@ class RenderTest {
         }
     }
 
-    @Test fun typedConversation() = render("typed-conversation") {
-        NotePanel({}) {}
-    }
 
     @Test fun editor() = render("journal") {
         val record=VoiceRecord("2026-12-17 08:30",1L,"备用钥匙放在书房的第二个抽屉。","",version=2,canUndo=true)
@@ -106,17 +100,26 @@ class RenderTest {
     fun smallReminderPage() = render("reminders-small") {
         ReminderPanel(reminders.copy(exact=false,notifications=false),{},{})
     }
-    @Test fun reminderHome() = render("reminders-home") {
-        AssistantScreen(AssistantSnapshot(phase = Phase.IDLE),notes,true,{},{},{},{},reminders=reminders)
+
+    @Test fun expressions() {
+        val view = CompanionView(org.robolectric.RuntimeEnvironment.getApplication())
+        val bitmap = Bitmap.createBitmap(426,923,Bitmap.Config.ARGB_8888)
+        val hashes = mutableSetOf<Int>()
+        for (phase in Phase.entries) {
+            view.render(AssistantSnapshot(phase=phase,level=.7f))
+            view.drawFrame(Canvas(bitmap),.5f,10f)
+            val pixels = IntArray(426*923)
+            bitmap.getPixels(pixels,0,426,0,0,426,923)
+            hashes.add(pixels.contentHashCode())
+            check(pixels.all { it ushr 24 == 255 })
+        }
+        check(hashes.size >= 6)
     }
 
     @Test fun home() = render("home") {
-        AssistantScreen(AssistantSnapshot(phase = Phase.IDLE),notes,true,{},{},{},{})
+        AssistantScreen(AssistantSnapshot(phase = Phase.IDLE)) {}
     }
 
-    @Test fun quiet() = render("quiet") {
-        AssistantScreen(AssistantSnapshot(phase = Phase.IDLE),notes,true,{},{},{},{},quiet = true)
-    }
 
     private val mixed = VoiceRecord("2026-12-18 20:12", 1,
         "今天下班晚，没健身，晚上吃了一碗面，最近睡眠质量不太好。", "", id = "demo", version = 1)
@@ -152,45 +155,32 @@ class RenderTest {
     @Test fun settings() = render("settings") {
         SettingsPanel(Settings(androidx.compose.ui.platform.LocalContext.current),
             AssistantSnapshot(phase = Phase.IDLE, hint = "说「大肥鱼」唤醒"), true,true,true,
-            {}, {}, {}, {}, {}, {}, {})
+            {}, {}, {}, {}, {}, {}, {},
+            listOf("全部记录","记忆库","提醒与待办","连续任务","分析与画像","唤醒历史").associateWith { {} })
     }
 
     @Test fun listening() = render("listening") {
-        AssistantScreen(AssistantSnapshot(phase = Phase.LISTENING,level = .78f),notes,true,{},{},{},{})
+        AssistantScreen(AssistantSnapshot(phase = Phase.LISTENING,level = .78f)) {}
     }
 
     @Test @Config(qualifiers = "w320dp-h640dp-xhdpi")
     fun small() = render("small") {
-        AssistantScreen(AssistantSnapshot(phase = Phase.OFF),Notebook(),false,{},{},{},{})
+        AssistantScreen(AssistantSnapshot(phase = Phase.OFF)) {}
     }
 
-    @Test fun note() = render("note") {
-        NotePanel({}, {})
-    }
 
     @Test fun saved() = render("saved") {
         AssistantScreen(AssistantSnapshot(phase = Phase.IDLE,recordId = "last",
-            userText = "帮我记一下，傍晚去河边拍日落",reply = notes.entries.last().content),
-            notes,true,{},{},{},{})
+            userText = "帮我记一下，傍晚去河边拍日落",reply = notes.entries.last().content)) {}
     }
 
     @Test @Config(qualifiers = "w360dp-h720dp-xxhdpi")
     fun answer() = render("answer") {
         AssistantScreen(AssistantSnapshot(phase = Phase.SPEAKING, userText = "备用钥匙在哪里？",
-            reply = "备用钥匙在玄关第二个抽屉。".repeat(8)),notes,true,{},{},{},{})
+            reply = "备用钥匙在玄关第二个抽屉。".repeat(8))) {}
     }
 
-    @Test fun everydayAnswer() = render("everyday-answer") {
-        AssistantScreen(AssistantSnapshot(phase=Phase.IDLE,userText="蒸玉米从什么时候开始计时？",
-            reply="水开、上汽后开始计时。",source="不应展示的调试来源"),
-            notes,true,{},{},{},{})
-    }
 
-    @Test fun interrupting() = render("interrupting") {
-        AssistantScreen(AssistantSnapshot(phase=Phase.SPEAKING,userText="介绍一下薄荷怎么养",
-            reply="薄荷喜欢阳光，盆土表面干了再浇水。可以定期修剪，促进新枝生长。"),
-            notes,true,{},{},{},{})
-    }
 
     @Test fun conversationSettings() = render("conversation") {
         val settings = Settings(androidx.compose.ui.platform.LocalContext.current)

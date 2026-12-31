@@ -20,9 +20,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.rememberCoroutineScope
-import com.incxy.xiaoji.ui.NotePanel
-import com.incxy.xiaoji.ui.quietStatus
 import kotlinx.coroutines.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
@@ -37,6 +34,7 @@ class MainActivity : ComponentActivity() {
     private var page by mutableStateOf(Page.Home)
     private var hasMic by mutableStateOf(false)
     private var hasNotify by mutableStateOf(false)
+    private var fromSettings = false
     private var hasOverlay by mutableStateOf(false)
 
     private val permissionLauncher = registerForActivityResult(
@@ -56,7 +54,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
-        if (intent?.action == Reminders.OPEN) page = Page.Reminders
+        if (intent?.action == Reminders.OPEN) { fromSettings = false; page = Page.Reminders }
         setContent { Content() }
 
         refreshPermissions()
@@ -65,7 +63,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == Reminders.OPEN) page = Page.Reminders
+        if (intent.action == Reminders.OPEN) { fromSettings = false; page = Page.Reminders }
     }
 
     override fun onResume() {
@@ -136,19 +134,6 @@ class MainActivity : ComponentActivity() {
         }, 800)
     }
 
-    private fun testWake() {
-        if (!hasMic) {
-            requestMic()
-            return
-        }
-        runCatching {
-            startService(
-                Intent(this, XiaojiService::class.java)
-                    .setAction(XiaojiService.ACTION_TEST_WAKE)
-            )
-        }
-    }
-
     private fun testSpeak() {
         runCatching {
             startService(
@@ -169,6 +154,7 @@ class MainActivity : ComponentActivity() {
         val reminders by Reminders.state.collectAsState()
         val reviews by PortraitReview.pending.collectAsState()
         val home = { page = Page.Home }
+        val back = { page = if (fromSettings) Page.Settings else Page.Home }
         val start = { if (hasMic) maybeStartService() else requestMic() }
 
         LaunchedEffect(store) {
@@ -180,26 +166,20 @@ class MainActivity : ComponentActivity() {
 
         XiaojiTheme {
             when (page) {
-                Page.Home -> AssistantScreen(snapshot, book, hasMic,
-                    onMic = {
-                        when (snapshot.phase) {
-                            Phase.THINKING, Phase.SPEAKING -> startService(Intent(this@MainActivity,
-                                XiaojiService::class.java).setAction(XiaojiService.ACTION_INTERRUPT))
-                            Phase.IDLE -> testWake()
-                            else -> start()
-                        }
-                    },
-                    onWrite = { page = Page.Write },
-                    reviewCount=reviews.size, onInsights = { page = Page.Insights },
-                    onSettings = { page = Page.Settings }, onWakeHistory = { page = Page.Wakes },
-                    reminders = reminders, onReminders = { page = Page.Reminders },
-                    task = task, onTask = { page = Page.Tasks },
-                    onHistory = { page = Page.History }, onRecall = { page = Page.Library }, quiet = quietStatus(settings))
+                Page.Home -> AssistantScreen(snapshot) { fromSettings = true; page = Page.Settings }
                 Page.Settings -> SettingsPanel(settings, snapshot, hasMic, hasNotify, hasOverlay,
                     onClose = home, onRestartService = ::restartService, onStopService = ::stopService,
                     onStartService = start, onTestSpeak = ::testSpeak,
-                    onRequestNotify = ::requestNotify, onRequestOverlay = ::requestOverlay)
-                Page.Reminders -> com.incxy.xiaoji.ui.ReminderPanel(reminders, home) {
+                    onRequestNotify = ::requestNotify, onRequestOverlay = ::requestOverlay,
+                    tools = mapOf(
+                        "全部记录" to { page = Page.History },
+                        "记忆库" to { page = Page.Library },
+                        "提醒与待办" to { page = Page.Reminders },
+                        "连续任务" to { page = Page.Tasks },
+                        "分析与画像" to { page = Page.Insights },
+                        "唤醒历史" to { page = Page.Wakes }
+                    ))
+                Page.Reminders -> com.incxy.xiaoji.ui.ReminderPanel(reminders, back) {
                     if (!hasNotify && Build.VERSION.SDK_INT >= 33 &&
                         shouldShowRequestPermissionRationale(Manifest.permission.POST_NOTIFICATIONS)) requestNotify()
                     else runCatching {
@@ -207,22 +187,15 @@ class MainActivity : ComponentActivity() {
                             .putExtra(AndroidSettings.EXTRA_APP_PACKAGE,packageName))
                     }.onFailure { Toast.makeText(this,"请在系统设置中允许小记通知",Toast.LENGTH_LONG).show() }
                 }
-                Page.Insights -> com.incxy.xiaoji.ui.InsightPanel(settings,home,
+                Page.Insights -> com.incxy.xiaoji.ui.InsightPanel(settings,back,
                     initial=if(reviews.isEmpty()) "周报" else "画像")
-                Page.Tasks -> com.incxy.xiaoji.ui.TaskPanel(store, task, home)
-                Page.Wakes -> com.incxy.xiaoji.ui.WakeHistoryPanel(home)
-                Page.History -> HistoryPanel(store, book, onClose = home)
-                Page.Library -> com.incxy.xiaoji.ui.LibraryPanel(home)
-                Page.Write -> NotePanel(home) { text ->
-                    if (snapshot.phase == Phase.IDLE || snapshot.continuing) {
-                        startService(Intent(this@MainActivity, XiaojiService::class.java)
-                            .setAction(XiaojiService.ACTION_TEXT).putExtra("text", text))
-                        home()
-                    } else Toast.makeText(context, "请先启动助手并等到待命状态", Toast.LENGTH_SHORT).show()
-                }
+                Page.Tasks -> com.incxy.xiaoji.ui.TaskPanel(store, task, back)
+                Page.Wakes -> com.incxy.xiaoji.ui.WakeHistoryPanel(back)
+                Page.History -> HistoryPanel(store, book, onClose = back)
+                Page.Library -> com.incxy.xiaoji.ui.LibraryPanel(back)
             }
         }
     }
 
-    private enum class Page { Home, Write, History, Wakes, Settings, Library, Tasks, Reminders, Insights }
+    private enum class Page { Home, History, Wakes, Settings, Library, Tasks, Reminders, Insights }
 }

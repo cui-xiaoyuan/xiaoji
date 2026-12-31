@@ -22,8 +22,6 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -50,27 +48,6 @@ internal fun Page(title: String, onClose: () -> Unit, actions: @Composable RowSc
             }
             content()
         }
-    }
-}
-
-@Composable
-internal fun NotePanel(onClose: () -> Unit, send: (String) -> Unit) {
-    var draft by remember { mutableStateOf("") }
-    val focus = remember { FocusRequester() }
-    Page("和小记对话", onClose, actions = {
-        GlassButton("发送", onClick = { send(draft.trim()) }, primary = true,
-            enabled = draft.isNotBlank() && draft.length <= 16000)
-    }) {
-        Column(Modifier.verticalScroll(rememberScrollState())) {
-            TextField(draft, { draft = it }, Modifier.fillMaxWidth().glass().focusRequester(focus),
-                placeholder = { Text("问问我的近况，或说说今天发生的事") }, minLines = 5, maxLines = 10,
-                textStyle = MaterialTheme.typography.titleMedium.copy(fontSize = 20.sp,lineHeight = 31.sp),
-                colors = fieldColors())
-            Spacer(Modifier.height(14.dp))
-            Hint(if (draft.length>16000) "请缩短到 16000 字符以内。" else
-                "AI 会判断该查档案、查网页还是记事。说“记一下”可直接暂存，后台整理上传。")
-        }
-        LaunchedEffect(Unit) { focus.requestFocus() }
     }
 }
 
@@ -206,7 +183,8 @@ internal fun NotePreferences(settings: Settings) {
 internal fun SettingsPanel(
     settings: Settings, snapshot: AssistantSnapshot, hasMic: Boolean, hasNotify: Boolean, hasOverlay: Boolean,
     onClose: () -> Unit, onRestartService: () -> Unit, onStopService: () -> Unit,
-    onStartService: () -> Unit, onTestSpeak: () -> Unit, onRequestNotify: () -> Unit, onRequestOverlay: () -> Unit
+    onStartService: () -> Unit, onTestSpeak: () -> Unit, onRequestNotify: () -> Unit, onRequestOverlay: () -> Unit,
+    tools: Map<String, () -> Unit> = emptyMap()
 ) {
     val context = LocalContext.current
     val running = snapshot.phase != Phase.OFF
@@ -226,6 +204,18 @@ internal fun SettingsPanel(
                 }
                 Hint(snapshot.error ?: snapshot.hint)
                 if (snapshot.timing.isNotBlank()) Hint(snapshot.timing)
+            }
+            if (snapshot.reply.isNotBlank()) Section("最近回复") {
+                SelectionContainer { Text(snapshot.reply) }
+            }
+            if (tools.isNotEmpty()) Section("记录与管理") {
+                tools.entries.chunked(2).forEach { pair ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        pair.forEach { (name, openPage) ->
+                            GlassButton(name, openPage, modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
             }
             VoicePreferences(settings,snapshot)
             Section("安静时段") {

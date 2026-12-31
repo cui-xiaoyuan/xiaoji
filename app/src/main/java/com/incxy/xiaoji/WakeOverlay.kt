@@ -17,6 +17,11 @@ import kotlin.math.*
 
 /** A non-interactive window. Never launches an activity or requests keyboard focus. */
 internal class WakeOverlay(private val context: Context) {
+    companion object {
+        // Read and written only on the UI thread.
+        internal var homeVisible = false
+    }
+
     private val main = Handler(Looper.getMainLooper())
     private val manager = context.getSystemService(WindowManager::class.java)
     private var view: WhaleCapsule? = null
@@ -26,6 +31,7 @@ internal class WakeOverlay(private val context: Context) {
 
     private val update = object : Runnable {
         override fun run() {
+            if (homeVisible) return hide()
             val capsule = view ?: return
             val state = AssistantBus.state.value
             val locked = context.getSystemService(KeyguardManager::class.java).isKeyguardLocked
@@ -40,7 +46,7 @@ internal class WakeOverlay(private val context: Context) {
 
     fun show() {
         main.post {
-            if (closed || !Settings.canDrawOverlays(context)) return@post
+            if (closed || homeVisible || !Settings.canDrawOverlays(context)) return@post
             main.removeCallbacks(remove)
             main.removeCallbacks(update)
             if (view == null) {
