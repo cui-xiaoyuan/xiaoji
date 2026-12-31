@@ -22,7 +22,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
 import com.incxy.xiaoji.ui.NotePanel
-import com.incxy.xiaoji.ui.RecallPanel
 import com.incxy.xiaoji.ui.quietStatus
 import kotlinx.coroutines.*
 import androidx.compose.ui.platform.LocalContext
@@ -167,10 +166,9 @@ class MainActivity : ComponentActivity() {
         val store = remember { RecordStore(context) }
         val book by RecordStore.notebook.collectAsState()
         val task by RecordStore.activeTask.collectAsState()
-        val scope = rememberCoroutineScope()
         val reminders by Reminders.state.collectAsState()
-        var savedFeedback by remember { mutableStateOf("") }
-        val home = { savedFeedback=""; page = Page.Home }
+        val reviews by PortraitReview.pending.collectAsState()
+        val home = { page = Page.Home }
         val start = { if (hasMic) maybeStartService() else requestMic() }
 
         LaunchedEffect(store) {
@@ -181,8 +179,6 @@ class MainActivity : ComponentActivity() {
         }
 
         XiaojiTheme {
-            if(page==Page.Home && savedFeedback.isNotBlank())
-                com.incxy.xiaoji.ui.FeedbackDialog(savedFeedback) { savedFeedback="" }
             when (page) {
                 Page.Home -> AssistantScreen(snapshot, book, hasMic,
                     onMic = {
@@ -194,11 +190,11 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onWrite = { page = Page.Write },
-                    onInsights = { page = Page.Insights },
+                    reviewCount=reviews.size, onInsights = { page = Page.Insights },
                     onSettings = { page = Page.Settings }, onWakeHistory = { page = Page.Wakes },
                     reminders = reminders, onReminders = { page = Page.Reminders },
                     task = task, onTask = { page = Page.Tasks },
-                    onHistory = { page = Page.History }, onRecall = { page = Page.Recall }, quiet = quietStatus(settings))
+                    onHistory = { page = Page.History }, onRecall = { page = Page.Library }, quiet = quietStatus(settings))
                 Page.Settings -> SettingsPanel(settings, snapshot, hasMic, hasNotify, hasOverlay,
                     onClose = home, onRestartService = ::restartService, onStopService = ::stopService,
                     onStartService = start, onTestSpeak = ::testSpeak,
@@ -211,24 +207,22 @@ class MainActivity : ComponentActivity() {
                             .putExtra(AndroidSettings.EXTRA_APP_PACKAGE,packageName))
                     }.onFailure { Toast.makeText(this,"请在系统设置中允许小记通知",Toast.LENGTH_LONG).show() }
                 }
-                Page.Insights -> com.incxy.xiaoji.ui.InsightPanel(settings,home)
+                Page.Insights -> com.incxy.xiaoji.ui.InsightPanel(settings,home,
+                    initial=if(reviews.isEmpty()) "周报" else "画像")
                 Page.Tasks -> com.incxy.xiaoji.ui.TaskPanel(store, task, home)
                 Page.Wakes -> com.incxy.xiaoji.ui.WakeHistoryPanel(home)
-                Page.Recall -> RecallPanel(home)
-                Page.History -> HistoryPanel(store, book, home)
-                Page.Write -> NotePanel(store, home) {
-                    home()
-                    val saved=it
-                    Toast.makeText(context, "已存到手机", Toast.LENGTH_SHORT).show()
-                    scope.launch {
-                        val feedback=withContext(Dispatchers.Default) { Insights.feedback(saved,settings) }
-                        if(page==Page.Home && settings.localMemory) savedFeedback=feedback
-                    }
-                    scope.launch(Dispatchers.IO) { runCatching { store.flushOutbox() } }
+                Page.History -> HistoryPanel(store, book, onClose = home)
+                Page.Library -> com.incxy.xiaoji.ui.LibraryPanel(home)
+                Page.Write -> NotePanel(home) { text ->
+                    if (snapshot.phase == Phase.IDLE || snapshot.continuing) {
+                        startService(Intent(this@MainActivity, XiaojiService::class.java)
+                            .setAction(XiaojiService.ACTION_TEXT).putExtra("text", text))
+                        home()
+                    } else Toast.makeText(context, "请先启动助手并等到待命状态", Toast.LENGTH_SHORT).show()
                 }
             }
         }
     }
 
-    private enum class Page { Home, Write, History, Wakes, Settings, Recall, Tasks, Reminders, Insights }
+    private enum class Page { Home, Write, History, Wakes, Settings, Library, Tasks, Reminders, Insights }
 }

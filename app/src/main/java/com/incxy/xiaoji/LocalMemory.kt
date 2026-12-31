@@ -146,6 +146,7 @@ internal object LocalMemory {
                 if (!settings.localMemory) return@execute
                 if (fresh !== old) vault.write(fresh)
                 current = fresh
+                PortraitReview.refresh(app,fresh.entries,changed=fresh !== old)
                 RecordStore.synced(writes)
                 val now = System.currentTimeMillis()
                 prefs.edit().putLong("checked",now).apply()
@@ -159,9 +160,20 @@ internal object LocalMemory {
             }
         }
     }
+    // Called on the dialogue worker. Wait behind the incremental pull on the serial executor.
+    fun refreshForQuestion(context: Context): Boolean {
+        refresh(context)
+        return runCatching {
+            executor.submit<Boolean> {
+                val result = state.value
+                available && result.checked > 0 && !result.busy && result.message.isBlank()
+            }.get(6, java.util.concurrent.TimeUnit.SECONDS)
+        }.getOrDefault(false)
+    }
     fun disable(context: Context) {
         val app = context.applicationContext
         Settings(app).localMemory=false
+        PortraitReview.reset(app)
         current = null
         state.value=SyncStatus(message="正在清除本地副本")
         executor.execute {

@@ -76,9 +76,6 @@ internal fun WakeHistoryPanel(onClose:()->Unit) {
 
 @Composable
 internal fun WakeCard(row:WakeLog, initiallyOpen:Boolean=false, remove:()->Unit) {
-    val context=LocalContext.current
-    val scope=rememberCoroutineScope()
-    var replay by remember(row.id) { mutableStateOf("") }
     var open by remember(row.id) { mutableStateOf(initiallyOpen) }
     val title=row.input.ifBlank { row.raw }.ifBlank { row.steps.lastOrNull()?.substringAfter("  ") ?: "等待识别" }
     Column(Modifier.fillMaxWidth().glass(24).padding(17.dp),verticalArrangement=Arrangement.spacedBy(7.dp)) {
@@ -100,17 +97,6 @@ internal fun WakeCard(row:WakeLog, initiallyOpen:Boolean=false, remove:()->Unit)
                         Text(value.ifBlank { "无" },fontSize=16.sp,lineHeight=23.sp)
                     }
                 }
-            }
-            row.lookup?.let { lookup ->
-                GlassButton("用当前笔记复查",{
-                    scope.launch {
-                        replay=if(!Settings(context).localMemory) "本地记忆已关闭。"
-                        else kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                            RecordStore.recall(lookup,row.at).answer
-                        }
-                    }
-                })
-                if(replay.isNotBlank()) Text("沿用当时的查询条件，当前结果为「$replay」",fontSize=15.sp,lineHeight=22.sp)
             }
             TextButton(onClick=remove,modifier=Modifier.align(Alignment.End)) { Text("删除这条",color=XiaojiColors.Error) }
         }

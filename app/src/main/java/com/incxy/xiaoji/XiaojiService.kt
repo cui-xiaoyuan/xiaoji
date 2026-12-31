@@ -43,6 +43,7 @@ class XiaojiService : Service() {
 
     companion object {
         private const val TAG = "XiaojiService"
+        const val ACTION_TEXT = "com.incxy.xiaoji.action.INPUT"
         const val ACTION_START = "com.incxy.xiaoji.action.START"
         const val ACTION_STOP = "com.incxy.xiaoji.action.STOP"
         const val ACTION_TEST_WAKE = "com.incxy.xiaoji.action.TEST_WAKE"
@@ -86,7 +87,6 @@ class XiaojiService : Service() {
     private enum class Mode { IDLE, LISTENING, THINKING, SPEAKING }
 
     /** 一轮对话的上下文与耗时打点 */
-    private val dialogue=RecentDialogue()
     private val appVersion by lazy { packageManager.getPackageInfo(packageName,0).versionName }
     private fun trace(kind:String, group:String?=null)=WakeTrace(kind,group) { log,first ->
         WakeHistory.write(applicationContext,log,first)
@@ -105,12 +105,17 @@ class XiaojiService : Service() {
         val requests = TurnRequests()
         val inspecting = AtomicBoolean(false)
         var monitorStarted = false
-        var voicedSince = 0L
-        var nextInspection = 0L
+        val playbackWindow = PlaybackWindow()
+        var playbackText = ""
         var interruption = ""
         var readOnly = false
+        var typed = false
+        var pendingChange: LibraryChange? = null
+        var portraitPrompt: PortraitChange? = null
+        @Volatile var noteQuestion: NoteQuestion? = null
+        var personalTopic: PersonalQuery? = null
         @Volatile var publicQuestion = false
-        var webTopic:String? = null
+        @Volatile var web: WebContext? = null
         var preRollSize = 0
         var rule:Pair<String,String>? = null
         var input=""
@@ -143,7 +148,6 @@ class XiaojiService : Service() {
     private lateinit var engine: VoiceEngine
     private lateinit var speaker: Speaker
     private lateinit var store: RecordStore
-    private lateinit var vectors: VectorIndex
     private lateinit var notifManager: NotificationManager
     private val main = Handler(Looper.getMainLooper())
 
@@ -197,8 +201,7 @@ class XiaojiService : Service() {
         appVersion
         LocalMemory.refresh(this)
         engine = VoiceEngine(this)
-        store = RecordStore(this)
-        vectors = VectorIndex(this)
+        store = RecordStore(this).also { it.onOrganized = ::afterUpload }
         speaker = Speaker(this)
         notifManager = getSystemService(NotificationManager::class.java)
         createChannels()
@@ -224,6 +227,12 @@ class XiaojiService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_TEXT -> {
+                val input = intent.getStringExtra("text")?.trim().orEmpty()
+                if (initialized && running && input.isNotEmpty()) submitText(input)
+                else toast("请等语音助手启动后再发送")
+                return START_STICKY
+            }
             ACTION_STOP -> {
                 stopSelf()
                 return START_NOT_STICKY
@@ -315,18 +324,14 @@ class XiaojiService : Service() {
                 }.start()
             }
 
-            // 记忆库同步 + 向量进程预热 + 内存向量索引，后台慢慢建
+            // 恢复待上传队列并刷新记录列表
             Thread {
                 runCatching {
                     runCatching { store.flushOutbox() }
                     runCatching { store.refresh() }
                         .onFailure { Log.w(TAG, "记忆库未连接，保留暂存记录") }
                     main.post(retryPending)
-                    vectors.open()
-                    EmbedClient.warmUp(this)
-                    backfillVectors()
-                    Log.i(TAG, "向量索引就绪，共 ${vectors.size()} 条")
-                }.onFailure { Log.e(TAG, "记忆库/向量初始化失败", it) }
+                }.onFailure { Log.e(TAG, "记忆库初始化失败", it) }
             }.start()
         } catch (t: Throwable) {
             fail("启动失败：${t.message}")
@@ -396,8 +401,8 @@ class XiaojiService : Service() {
         if (state == Mode.LISTENING) return handleListening(samples)
         pushWakeAudio(samples)
         val old = currentTurn
-        if (old != null && settings.bargeIn && settings.followUp && asrReady && old.input.isNotBlank() &&
-            (state==Mode.SPEAKING || AssistantBus.state.value.phase==Phase.SPEAKING || old.publicQuestion)) {
+        if (old != null && settings.bargeIn && asrReady && old.input.isNotBlank() &&
+            (state==Mode.SPEAKING || AssistantBus.state.value.phase==Phase.SPEAKING || speaker.audible.isNotEmpty() || old.publicQuestion)) {
             inspectPlayback(old,samples)
         }
         val keyword = ListeningPolicy.detect(SystemClock.elapsedRealtime(), kwsCooldownUntil) {
@@ -428,31 +433,34 @@ class XiaojiService : Service() {
         }
         val frame = engine.feedVad(samples)
         val now = SystemClock.elapsedRealtime()
-        if (frame.hasVoice && turn.voicedSince==0L) turn.voicedSince = now
-        val ended = frame.segments.isNotEmpty()
-        val start = turn.voicedSince
-        if (ended) turn.voicedSince = 0
-        if (!ended && (!frame.hasVoice || now < turn.nextInspection || now-start < 180)) return
+        val window = turn.playbackWindow.next(now,samples,frame.hasVoice,frame.segments.isNotEmpty(),
+            turn.inspecting.get()) ?: return
         if (!turn.inspecting.compareAndSet(false,true)) return
-        turn.nextInspection = now+440
-        val window = if (start==0L) 1100L else (now-start+410).coerceIn(650L,2300L)
         val clip = wakeTail(window)
-        val playing = speaker.audible
+        val playing = speaker.audible+"，"+AssistantBus.state.value.reply
         asrExecutor.execute {
             try {
                 if (!isCurrent(turn)) return@execute
-                val text = runCatching { engine.recognize(clip.copyOf(clip.size+2400)) }.getOrNull() ?: return@execute
-                val kind = Interrupt.detect(text, playing.ifBlank { AssistantBus.state.value.reply+"我查一下" }) ?: return@execute
+                fun inspect(audio:FloatArray):Pair<Interrupt,String>? {
+                    val text=runCatching { engine.recognize(audio.copyOf(audio.size+3200)) }.getOrNull() ?: return null
+                    val kind=Interrupt.detect(text,playing) ?: return null
+                    return kind to Interrupt.separate(text,playing)
+                }
+                // A long continuous TTS echo can dominate the rolling transcript.
+                // Retry only the newest syllables when the first pass missed the user.
+                val (kind,text) = inspect(clip) ?: if (clip.size>VoiceEngine.SAMPLE_RATE &&
+                    isCurrent(turn) && SystemClock.elapsedRealtime()-now<320)
+                    inspect(clip.copyOfRange(clip.size-10400,clip.size)) ?: return@execute else return@execute
                 main.post {
-                    if (currentTurn !== turn || !isCurrent(turn) || !settings.bargeIn || !settings.followUp) return@post
+                    if (!isCurrent(turn) || !settings.bargeIn) return@post
                     if (kind == Interrupt.Stop) stopAnswer(turn,"语音停止")
-                    else takeOver(turn,kind,text,window+(SystemClock.elapsedRealtime()-now))
+                    else takeOver(turn,kind,text,window+(SystemClock.elapsedRealtime()-now),playing)
                 }
             } finally { turn.inspecting.set(false) }
         }
     }
 
-    private fun takeOver(old:Turn, kind:Interrupt, heard:String, window:Long) {
+    private fun takeOver(old:Turn, kind:Interrupt, heard:String, window:Long, playing:String) {
         val partial = AssistantBus.state.value.reply
         old.cancelled = true
         speaker.stop()
@@ -464,15 +472,17 @@ class XiaojiService : Service() {
         next.confirmed = true
         next.group = old.trace?.group
         next.readOnly = true
+        next.playbackText = playing
         next.trace = trace("播报中插话",next.group)
         next.lookup = old.lookup
+        next.personalTopic = old.personalTopic
         next.finding = old.finding
-        next.webTopic = old.webTopic
+        next.web = old.web
         next.history = if (old.publicQuestion && old.history.lastOrNull()?.first != old.input)
             (old.history+(old.input to partial)).takeLast(3) else old.history
         currentTurn = next
         val question = kind==Interrupt.Question
-        val prefix = wakeTail(if (question) window else 220L)
+        val prefix = wakeTail(window)
         AssistantBus.update { it.copy(phase=Phase.LISTENING, hint="我在听", reply="", userText="",
             continuing=true, source="", recordId=null, timing="") }
         startListening(next,prefix)
@@ -789,9 +799,11 @@ class XiaojiService : Service() {
         updateNotification("正在识别…")
 
         ioExecutor.execute {
-            val text = if (turn.interruption.isEmpty()) buildTranscript(turn, samples)
-                else runCatching { Interrupt.strip(engine.recognize(samples)) }.getOrNull()
-                    ?.takeIf { it.isNotBlank() } ?: turn.interruption
+            val text = if (!turn.readOnly) buildTranscript(turn, samples)
+                else runCatching {
+                    val full=engine.recognize(samples)
+                    Interrupt.strip(Interrupt.separate(full,turn.playbackText))
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: turn.interruption
             turn.trace?.step("完成本地语音识别",raw=text)
             if (!isCurrent(turn)) return@execute
 
@@ -812,19 +824,18 @@ class XiaojiService : Service() {
                 return@execute
             }
             if (Recall.stop(cleaned) || Recall.clean(cleaned) in Interrupt.stop) {
-                dialogue.clear()
                 turn.trace?.step("主动结束对话",input=cleaned)
                 main.post { dropSilently(turn) }
                 return@execute
             }
-            if (cleaned.isBlank() || isMeaningless(cleaned)) {
+            if (cleaned.isBlank() || isMeaningless(cleaned) && SmartNote.command(cleaned)==null) {
                 // 只说了唤醒词，或识别出来的只是没有信息量的词：不记录、不播报，直接回待命
                 turn.trace?.step("空指令或仅有语气词，已忽略",input=cleaned)
                 main.post { dropSilently(turn) }
                 return@execute
             }
 
-            if (!turn.readOnly && learnTerm(turn,cleaned)) return@execute
+            if (!turn.readOnly && turn.noteQuestion==null && learnTerm(turn,cleaned)) return@execute
             val corrected = reviewSpeech(turn,cleaned,samples)
             if (!isCurrent(turn)) return@execute
             val instruction = VoiceInstruction.parse(corrected)
@@ -922,46 +933,6 @@ class XiaojiService : Service() {
         return meaninglessParts.replace(normalized, "").isEmpty()
     }
 
-    /**
-     * 混合检索：向量语义命中 + 关键词命中，一起交给 AI 当上下文。
-     * 向量进程没准备好时立刻跳过，不做 5 秒等待。
-     */
-    private fun findRelated(text: String): List<VoiceRecord> {
-        val keywordHits = store.search(text, 4)
-        if (!vectors.ready) return keywordHits
-
-        val queryVec = EmbedClient.embed(this, text, true, nonBlocking = true) ?: return keywordHits
-        val vectorHits = vectors.search(queryVec, 5)
-        if (vectorHits.isEmpty()) return keywordHits
-
-        val byKey = store.all().associateBy { RecordStore.keyOf(it) }
-        val semantic = vectorHits.mapNotNull { byKey[it.first] }
-        return (semantic + keywordHits)
-            .distinctBy { RecordStore.keyOf(it) }
-            .take(5)
-    }
-
-    private fun indexRecord(record: VoiceRecord) {
-        if (!vectors.ready) return
-        val content = record.content
-        ioExecutor.execute {
-            runCatching {
-                val vec = EmbedClient.embed(this, content, false) ?: return@execute
-                vectors.put(RecordStore.keyOf(record), vec)
-                Log.i(TAG, "向量已生成：维度=${vec.size}，索引共 ${vectors.size()} 条")
-            }
-        }
-    }
-
-    private fun backfillVectors() {
-        for (record in store.all()) {
-            val key = RecordStore.keyOf(record)
-            if (vectors.has(key)) continue
-            val vec = EmbedClient.embed(this, record.content, false) ?: continue
-            vectors.put(key, vec)
-        }
-    }
-
     // The next turn has a fresh VAD, timeout and audio policy. Only ordinary AI
     // exchanges go into history. Retrieved personal information never enters it.
     private fun afterAnswer(turn: Turn) {
@@ -977,8 +948,12 @@ class XiaojiService : Service() {
             next.acknowledged = true
             next.confirmed = true
             next.rule = turn.rule
+            next.pendingChange = turn.pendingChange
+            next.portraitPrompt = turn.portraitPrompt
+            next.noteQuestion = turn.noteQuestion
+            next.personalTopic = turn.personalTopic
             next.history = turn.history
-            next.webTopic = turn.webTopic
+            next.web = turn.web
             next.lookup = turn.lookup
             next.finding = turn.finding
             next.editPrompt = turn.editPrompt
@@ -991,21 +966,26 @@ class XiaojiService : Service() {
         },180)
     }
 
-    private fun localAnswer(turn: Turn, finding: Finding, retain: Boolean = true, spokenAnswer: String = finding.answer) {
+    private fun localAnswer(turn: Turn, finding: Finding, retain: Boolean = true,
+                            spokenAnswer: String = finding.answer, preserveContext: Boolean = false) {
         if (!isCurrent(turn)) return
-        turn.trace?.step(listOf("本地处理",finding.source,
-            finding.items.joinToString("；") { it.label+" "+it.ref+" "+it.text.take(100) })
-            .filter { it.isNotBlank() }.joinToString(" · "),reply=finding.answer)
+        val compact=if (spokenAnswer==finding.answer && finding.source.isNotBlank() && !turn.readAnswer &&
+            turn.editPrompt==null && turn.pendingChange==null && turn.portraitPrompt==null)
+            AnswerStyle.spoken(turn.input,spokenAnswer,finding,turn.lookup) else finding.answer
+        turn.trace?.step("已回答",reply=compact)
         if (retain) {
-            turn.finding = finding
-            if (settings.followUp && settings.localMemory) dialogue.answered(SystemClock.elapsedRealtime(),turn.input,finding.answer,turn.lookup)
+            turn.finding = finding.copy(answer=compact)
         }
-        turn.webTopic = null
-        turn.history = emptyList()
-        AssistantBus.update { it.copy(phase=Phase.SPEAKING,hint="回答",reply=finding.answer,source=finding.source) }
+        if (!preserveContext) {
+            turn.web = null
+            turn.history = emptyList()
+        }
+        AssistantBus.update { it.copy(phase=Phase.SPEAKING,hint="回答",reply=compact,source="") }
         if (turn.readAnswer) {
             speaker.speak(finding.answer, { running && currentTurn === turn && isCurrent(turn) }) { afterAnswer(turn) }
-        } else say(turn,spokenAnswer) { afterAnswer(turn) }
+        } else {
+            say(turn,if (spokenAnswer==finding.answer) compact else spokenAnswer) { afterAnswer(turn) }
+        }
     }
 
     private fun learnTerm(turn:Turn,text:String):Boolean {
@@ -1036,7 +1016,7 @@ class XiaojiService : Service() {
         val learned = settings.terms()
         val local = Terms.correct(text,learned)
         if (local != text) turn.trace?.step("本地词库纠正",input=local)
-        if (turn.readOnly || turn.interruption.isNotEmpty() || !Terms.review(text,settings.hybrid) || turn.lookup!=null || turn.editPrompt!=null ||
+        if (turn.noteQuestion!=null || SmartNote.command(local)!=null || turn.readOnly || turn.interruption.isNotEmpty() || !Terms.review(text,settings.hybrid) || turn.lookup!=null || turn.editPrompt!=null ||
             turn.reminderPrompt!=null || turn.preRollSize>=samples.size || !hasNetwork() ||
             settings.baseUrl!="https://api.deepseek.com" || settings.apiKey.isBlank() ||
             !isCurrent(turn) || RecordStore.activeTask.value!=null) return local
@@ -1062,11 +1042,171 @@ class XiaojiService : Service() {
         localAnswer(turn, Finding(reason,""), retain=false)
     }
 
+    private fun submitText(text: String) {
+        val previous = currentTurn
+        if (mode != Mode.IDLE && !(mode == Mode.LISTENING && previous?.followUp == true && !speechStarted)) {
+            toast("请等本轮结束再发送")
+            return
+        }
+        val turn = if (mode == Mode.LISTENING && previous != null) previous
+            else Turn(turnSeq.incrementAndGet(), TurnAudio(true))
+        turn.typed = true
+        turn.audio.mute()
+        turn.input = text
+        turn.trace = trace("文字输入",turn.group)
+        turn.trace?.step("收到文字",input=text)
+        currentTurn = turn
+        listeningStarted = false
+        mode = Mode.THINKING
+        AssistantBus.update { it.copy(phase=Phase.THINKING, userText=text, reply="",source="",
+            hint="正在处理…", continuing=false,recordId=null, timing="") }
+        ioExecutor.execute {
+            try { handleUserText(turn, text) }
+            catch (_: Exception) { failure(turn,"处理未完成，请核对记忆库。") }
+        }
+    }
+
+    private fun changeMemory(turn: Turn, text: String): Boolean {
+        val pending = turn.pendingChange
+        turn.pendingChange = null
+        if (pending != null) {
+            val response = if (!ChangeIntent.accepted(pending.mode, text) || turn.readOnly) "已取消，没有改动记忆库。"
+            else try {
+                if (!isCurrent(turn)) return true
+                LibraryApi(MemoryClient(this)).commit(pending)
+                LocalMemory.refresh(this)
+                ioExecutor.execute { runCatching { store.refresh(full=true) } }
+                if (pending.mode=="delete") "已从记忆库删除，历史版本保留。" else "记忆库已更新。"
+            } catch (e:JournalRejected) {
+                if (e.status==409) "记录已变化，请重新核对。" else "未能执行，请到记忆库选择具体条目。"
+            } catch (_:Exception) { "未能确认修改结果，请到记忆库核对。" }
+            localAnswer(turn,Finding(response,"个人记忆库"))
+            return true
+        }
+        val change = ChangeIntent.parse(text) ?: return false
+        if (turn.readOnly || !settings.followUp || change.search.length < 2 ||
+            change.search in setOf("全部","所有","所有记录","全部记录","记忆库","记录")) {
+            localAnswer(turn,Finding("没有改动。请在记忆库中选择一条具体记录。",""))
+            return true
+        }
+        val api = LibraryApi(MemoryClient(this))
+        val latest = change.search in setOf("刚才那条","刚才","上一条","刚刚那条","刚才的","刚才的记录")
+        val row = if (latest) store.recentTarget()?.takeIf { it.version>0 }?.let {
+            LibraryRow(it.serverId,it.version,"voice",it.type,it.timeText,it.content,emptyMap(), emptyList())
+        } else api.find(change.search).uniqueRow()
+        if (row == null || row.fields.isNotEmpty() || row.body.length > 150) {
+            localAnswer(turn,Finding("无法唯一确认要改的内容。请在记忆库里选择记录或具体字段，没有改动。",""))
+            return true
+        }
+        val deleting = change.replacement == null
+        turn.pendingChange = LibraryChange(if (deleting) "delete" else "replace",row,text=change.replacement.orEmpty())
+        val ask = if (deleting) "要删除这条记录吗？请说确认删除。" else "要改成「${change.replacement}」吗？请说确认修改。"
+        val link = if (row.kind=="voice") "有关联的每日或档案内容也会一起改动。" else ""
+        localAnswer(turn,Finding("${row.heading}，「${row.body}」。$link$ask","个人记忆库"))
+        return true
+    }
+
+    private fun reviewPortrait(turn: Turn, text: String): Boolean {
+        val draft=turn.portraitPrompt
+        turn.portraitPrompt=null
+        if (draft==null && !PortraitReview.asks(text) && !PortraitReview.accepts(text)) return false
+        turn.lookup=null
+        turn.finding=null
+        turn.personalTopic=null
+        val reply=when {
+            draft!=null -> when {
+                turn.readOnly || !PortraitReview.accepts(text) || draft.manual || !settings.followUp ->
+                    "没有更新画像。可以在分析与画像里继续核对。"
+                else -> PortraitReview.confirm(this,draft,draft.value) { isCurrent(turn) }
+            }
+            PortraitReview.accepts(text) -> "当前没有刚刚核对过的建议，没有更新画像。"
+            !settings.localMemory -> "请先在设置里开启本地记忆，才能核对画像变化。"
+            !LocalMemory.refreshForQuestion(this) -> "暂时无法核对最新记录，请稍后再试。"
+            else -> {
+                if (!isCurrent(turn)) return true
+                val items=PortraitReview.pending.value
+                val single=items.singleOrNull()
+                when {
+                    items.isEmpty() -> "最近 90 天没有发现待确认的画像变化。"
+                    single==null -> "有 ${items.size} 项待确认，涉及${items.map { it.key }.distinct().joinToString("、")}。请在分析与画像中逐项核对。"
+                    single.manual -> "有一项身体限制需要你亲自核对，请打开分析与画像。"
+                    single.conflict && single.old==null -> "两次记录有不同说法，请到分析与画像查看两条原文。"
+                    turn.readOnly || !settings.followUp || single.value.length>60 || single.sources.first().text.length>70 ||
+                        single.content(single.value)==null || (single.old?.text?.length ?: 0)>60 ->
+                        "有一项${single.key}变化，请在分析与画像中核对。"
+                    !turn.typed && !turn.readAnswer && !settings.speakContent ->
+                        "有一项${single.key}变化。要听详情，请说请朗读，查看画像更新。"
+                    else -> {
+                        turn.portraitPrompt=single
+                        val before=single.old?.let { "原来是「${it.text}」。" }.orEmpty()
+                        "${single.key}。$before${single.sources.first().day} 的记录提到「${single.sources.first().text}」。要更新为「${single.value}」吗？请说确认更新画像，或者取消。"
+                    }
+                }
+            }
+        }
+        localAnswer(turn,Finding(reply,"个人画像"),retain=false)
+        return true
+    }
+
     private fun handleUserText(turn: Turn, text: String) {
         if (!isCurrent(turn)) return
-        val actions = Conversation.allowActions(turn.readOnly,text,turn.webTopic!=null)
-        if (!actions && (EventRecall.explicit(text) || Tasks.mayBeTask(text) ||
-            ReminderParser.parse(text)!=null || Journal.command(text)!=null && !text.startsWith("改成"))) {
+        val pendingMeaning=turn.noteQuestion
+        turn.noteQuestion=null
+        if (pendingMeaning!=null && !turn.readOnly && settings.followUp) {
+            if (Recall.clean(text) in setOf("不用管","不用了","不解释","算了","不知道","不清楚","跳过","就这样","先不管","按原来的","取消")) {
+                localAnswer(turn,Finding("已保留原记录。",""),retain=false)
+                return
+            }
+            val explanation=pendingMeaning.explanation(text)
+            if (explanation!=null) {
+                val target=store.recentTarget()
+                if (target==null || !pendingMeaning.matches(target)) {
+                    localAnswer(turn,Finding("记录已变化，没有追加。",""),retain=false)
+                    return
+                }
+                if (!isCurrent(turn)) return
+                val result=store.revise(target,Edit("supplement",explanation))
+                if (result.saved) store.recentTarget()?.takeIf { it.id==target.id }?.let { saved ->
+                    ioExecutor.execute { runCatching { store.saveTags(saved,MemoryTags.local(saved.content)) } }
+                }
+                localAnswer(turn,Finding(if(result.saved) "补充好了。" else result.message,""),retain=false)
+                return
+            }
+        }
+        if (turn.editPrompt==null && turn.pendingChange==null &&
+            turn.reminderPrompt==null && RecordStore.activeTask.value==null && reviewPortrait(turn,text)) return
+        if (PersonalAssistant.vetoed(text) && turn.editPrompt==null && turn.pendingChange==null) {
+            localAnswer(turn,Finding("好的，不记。",""),retain=false)
+            return
+        }
+        // A dedicated dictation is data, even if it quotes a question or a reminder.
+        // Never override a pending edit/delete prompt or infer a command from TTS echo.
+        val dictation=SmartNote.command(text)
+        if (dictation!=null && turn.editPrompt==null && turn.pendingChange==null &&
+            turn.reminderPrompt==null && RecordStore.activeTask.value==null) {
+            if (dictation.isBlank() || isMeaningless(dictation)) {
+                localAnswer(turn,Finding(if (settings.followUp) "请说要记的内容。" else "请把内容一起说出来。",""),retain=false)
+            } else saveNote(turn,dictation)
+            return
+        }
+        val everydayFollow=AnswerStyle.followUp(text,turn.history)
+        val topic = turn.personalTopic
+        turn.personalTopic = null
+        val activeTopic = topic?.takeIf { settings.personalAnswers && store.configured }
+        val today = java.time.LocalDate.now(Recall.zone)
+        val follow = activeTopic?.follow(text,today) ?: if (topic == null && turn.finding != null &&
+            settings.personalAnswers && store.configured && turn.editPrompt == null && turn.pendingChange == null &&
+            turn.reminderPrompt == null && RecordStore.activeTask.value == null)
+            PersonalQuery.afterStats(turn.lookup,text,today) else null
+        val actions = !everydayFollow && follow == null && Conversation.allowActions(turn.readOnly,text,turn.web!=null)
+        if (turn.editPrompt == null && turn.reminderPrompt == null && RecordStore.activeTask.value == null &&
+            changeMemory(turn, text)) return
+        if (PersonalAssistant.vetoed(text)) {
+            localAnswer(turn, Finding("好的，这句话不保存。",""))
+            return
+        }
+        if (!actions && !everydayFollow && follow == null && (EventRecall.explicit(text) || Tasks.mayBeTask(text) ||
+            ReminderParser.parse(text)!=null || Journal.command(text)!=null && !Conversation.isRefinement(text))) {
             localAnswer(turn,Finding("插话时没有改动记录。请重新唤醒后再说这条指令。",""),retain=false)
             return
         }
@@ -1087,7 +1227,6 @@ class XiaojiService : Service() {
             if (task != null) {
                 turn.trace?.step("连续任务")
                 task.queued?.let { record ->
-                    indexRecord(record)
                     ioExecutor.execute { runCatching { store.flushOutbox() } }
                 }
                 turn.lookup = null
@@ -1102,8 +1241,8 @@ class XiaojiService : Service() {
         val pending=prompt?.first
         val edit=if (!actions) null else when {
             prompt==null -> Journal.command(text)
-            prompt.second.mode=="undo" -> if (Recall.clean(text) in setOf("确认","确认撤销","确定撤销","是的确认撤销"))
-                prompt.second else null
+            prompt.second.mode=="undo" || prompt.second.text.isNotBlank() ->
+                if (ChangeIntent.accepted(prompt.second.mode,text)) prompt.second else null
             else -> Journal.continuation(prompt.second,text)
         }
         if (pending!=null || edit!=null) {
@@ -1113,7 +1252,7 @@ class XiaojiService : Service() {
                 edit==null -> "已取消，没有修改。"
                 edit.mode=="clarify" -> "请说更正或补充的具体内容，也可以在全部记录里选中一条。"
                 target==null -> "没有找到刚才操作的记录，请到全部记录里选择。"
-                pending!=null && store.recentTarget()!=pending -> "目标记录已变化，没有修改。"
+                pending!=null && store.recentTarget()?.copy(classification=null)!=pending.copy(classification=null) -> "目标记录已变化，没有修改。"
                 target.version<1 -> "这条记录还没同步，稍后再改。"
                 edit.mode=="undo" && !target.canUndo -> "这条记录没有可撤销的手机操作。"
                 pending==null && edit.text.isBlank() -> {
@@ -1128,9 +1267,16 @@ class XiaojiService : Service() {
                         }
                     }
                 }
+                edit.mode!="undo" && prompt?.second?.text.isNullOrBlank() -> {
+                    if (!settings.followUp) "没有提交，请到记忆库确认修改。"
+                    else {
+                        turn.editPrompt = target to edit
+                        val op = if (edit.mode=="supplement") "补充" else "改成"
+                        "将「${target.content.take(80)}」$op「${edit.text.take(100)}」，请说确认修改。"
+                    }
+                }
                 else -> {
                     val result=store.revise(target,edit)
-                    if (result.saved && !result.removed) store.recentTarget()?.let { indexRecord(it) }
                     result.message
                 }
             }
@@ -1138,83 +1284,107 @@ class XiaojiService : Service() {
             localAnswer(turn,Finding(response,""))
             return
         }
-        val explicit=actions && EventRecall.explicit(text)
-        val at=SystemClock.elapsedRealtime()
-        val remember=settings.followUp && settings.localMemory
-        if (!remember) dialogue.clear()
-        if (!explicit && remember) dialogue.quote(at,text)?.let {
-            turn.trace?.step("复述刚才的对话")
-            localAnswer(turn,it,retain=false)
+        if (Conversation.repeatAnswer(text)) {
+            val last = turn.history.lastOrNull()?.second?.takeIf { it.isNotBlank() }
+                ?.let { Finding(it, turn.web?.source.orEmpty()) }
+                ?: turn.finding?.takeIf { topic != null }
+            turn.personalTopic = topic
+            turn.trace?.step("本机重播上一轮回答")
+            localAnswer(turn, last ?: Finding("上一轮没有可以重播的回答。", ""),
+                retain = false, preserveContext = true)
             return
         }
-        val previous=turn.lookup ?: if(remember) dialogue.previous(at,text) else null
-        val route = Conversation.route(text, settings.webSearch)
-        val plan=if (explicit) null else Conversation.lookup(text,previous)
-        if (!explicit && !settings.webSearch && Conversation.route(text,true)==WebRoute.Search && plan==null)
-            return failure(turn,"联网搜索已关闭，请在设置中开启。")
-        val measured = InsightParser.note(text,java.time.LocalDate.now(Recall.zone))?.let {
-            it.values.isNotEmpty() || it.fact!=null
-        } == true
-        if (actions && (explicit || (!Recall.asks(text) && route==WebRoute.Off)) && (explicit || plan?.topic !in setOf("event","insight","portrait")) &&
-            (measured || Journal.structured(text)) && (!turn.followUp || explicit)) {
-            turn.trace?.step("结构化记事")
-            appendRecordNow(turn,text,text,"已记录")
-            return
-        }
-        if (!explicit && Recall.source(text) && plan?.topic!="event" && (turn.finding!=null || previous==null)) {
-            val last=turn.finding
-            val answer=last?.explain() ?: "上一轮没有可以核实的记忆来源。"
-            localAnswer(turn,Finding(answer,last?.source.orEmpty()),retain=false)
-            return
-        }
-        if (!explicit && WakeDialogue.asksOwner(text)) {
-            val name = if (settings.localMemory) LocalMemory.owner() else null
-            val answer = WakeDialogue.identityAnswer { name ?: MemoryClient(this).ownerName() }
-            turn.lookup=Lookup("profile",keyword="姓名")
-            localAnswer(turn,Finding(answer,if (answer.startsWith("你是")) "个人档案 · 基本信息 · 姓名" else ""))
-            return
-        }
-        if (plan != null) {
-            turn.lookup=plan
-            turn.trace?.step("查记忆 · ${plan.topic} · 关键词「${plan.keyword}」 · ${plan.dates ?: "不限日期"}"+
-                (if(previous!=null) " · 承接上文" else ""),lookup=plan)
-            if (settings.localMemory && !LocalMemory.available) LocalMemory.refresh(this)
-            val result=when {
-                !settings.localMemory -> Finding("本地记忆已关闭，可在设置中开启。","")
-                else -> (if(remember) dialogue.mention(at,plan) else null) ?: RecordStore.recall(plan)
+        if (Conversation.asksSource(text) && !Conversation.privateInput(text) &&
+            Recall.clean(text) !in setOf("我什么时候说的", "哪天记的")) {
+            turn.web?.let { web ->
+                turn.trace?.step("查看上次搜索的网页来源")
+                localAnswer(turn, web.sources(), retain = false, preserveContext = true)
+                return
             }
-            localAnswer(turn,result)
-            return
         }
-        if (route != WebRoute.Search && turn.lookup!=null && turn.lookup?.topic!="event" && !explicit && !Regex("天气|下雨|新闻|气温|实时|股票|股价|汇率").containsMatchIn(text)) {
-            localAnswer(turn,Finding("请说清想查的时间或关键词，例如上个月的训练记录。",""),retain=false)
-            return
+        if (Conversation.asksSource(text) && topic!=null) {
+            turn.personalTopic=topic
+            val last=turn.finding
+            val evidence=last?.items?.take(3)?.joinToString("；") { "${it.label}「${it.text.take(80)}」" }.orEmpty()
+            return localAnswer(turn,Finding(evidence.ifBlank { last?.source ?: "没有可核实的来源。" },""),
+                retain=false,preserveContext=true)
         }
-        val key = settings.apiKey
-        val askOnly = !explicit && (turn.followUp || turn.readAnswer || Recall.asks(text) ||
-            Conversation.route(text,true) != WebRoute.Off || turn.webTopic != null)
-        if (key.isBlank() || !hasNetwork()) {
-            if (explicit) appendRecordNow(turn,text,text,successSpoken="已按原话暂存")
-            else failure(turn, if (key.isBlank()) "请先在设置里配置 AI 密钥。" else "手机没有网络，暂时无法回答。")
-            return
+        val key=settings.apiKey
+        if (!MemoryTags.canSend(text)) return failure(turn,"这句话不适合发送给 AI，请换个说法。")
+        if (key.isBlank()) return failure(turn,"请先配置 AI 密钥。")
+        if (!hasNetwork()) return failure(turn,"网络不可用。要记事请说“记一下”。")
+        AssistantBus.update { it.copy(hint="正在理解…") }
+        val previous=when {
+            topic!=null -> "档案"
+            turn.web!=null -> "网页"
+            turn.lookup?.topic=="event" -> "记事"
+            else -> "无"
         }
-        if (explicit) {
-            turn.trace?.step("明确记事 · 先保存再整理")
-            fastRecord(turn,text,key)
-            return
+        val route=IntentRouter.decide(text,previous) {
+            AiClient.noteCompletion(key,settings.baseUrl,settings.model,it,IntentRouter.prompt,16,turn.requests)
         }
-        val topic = turn.webTopic
-        val query = Conversation.query(topic,text,settings.webSearch)
-        val continuing = query != text
-        val needWeb = route == WebRoute.Search || continuing
-        val related = if (!settings.localMemory || turn.followUp || route != WebRoute.Off ||
-            !Regex("我之前|我上次|我以前|我提到|你记得|我的记录").containsMatchIn(text))
-            emptyList() else runCatching { findRelated(text) }.getOrDefault(emptyList())
         if (!isCurrent(turn)) return
-        turn.trace?.step("AI · "+settings.model+" · 普通对话 ${turn.history.size} 轮 · 相关笔记 ${related.size} 条")
-        turn.publicQuestion = route!=WebRoute.Off && related.isEmpty()
+        turn.trace?.step("AI 意图 · "+(route?.name ?: "未确认"))
+        when (route) {
+            null -> return failure(turn,"AI 暂时没听懂，请再说一次。")
+            IntentRoute.PASS -> {
+                turn.personalTopic=topic
+                return localAnswer(turn,Finding("好的。",""),retain=false,preserveContext=true)
+            }
+            IntentRoute.CLARIFY -> return localAnswer(turn,Finding("请带上内容说“记一下”“查档案”或“查网页”。",""),retain=false)
+            IntentRoute.NOTE -> {
+                if (turn.readOnly) return failure(turn,"要记事请说“记一下”。")
+                return saveNote(turn,text)
+            }
+            IntentRoute.ARCHIVE -> {
+                if (!settings.personalAnswers || !store.configured) return failure(turn,"请先绑定并开启记忆库回答。")
+                if (RecordStore.notebook.value.pendingIds.isNotEmpty() &&
+                    Regex("刚才|刚刚|上一条|最后一条|最新一条").containsMatchIn(text))
+                    return failure(turn,"还有记录在上传，稍后再查。")
+                activeTopic?.invalidPeriod(text,today)?.let { reason ->
+                    turn.personalTopic = activeTopic
+                    return localAnswer(turn, Finding(reason,""),retain=false)
+                }
+                val plan=Conversation.lookup(text,turn.lookup)
+                val query=follow ?: PersonalQuery.start(text,plan,PersonalIntent.Ask,today)
+                    ?: PersonalQuery(text,plan ?: Lookup("personal",Dates.parse(Recall.clean(text),today)))
+                turn.web=null
+                turn.history=emptyList()
+                turn.personalTopic=query
+                turn.lookup=query.filter
+                turn.finding=null
+                AssistantBus.update { it.copy(hint="正在查档案…") }
+                val answer=try {
+                    val client=MemoryClient(this)
+                    if (WakeDialogue.asksOwner(text)) Finding(WakeDialogue.identityAnswer { client.ownerName() },"个人档案")
+                    else {
+                        val api=LibraryApi(client)
+                        val current=if (query.advice!=null && query.compare==null)
+                            api.adviceEntries(query) { isCurrent(turn) && settings.personalAnswers } else null
+                        api.exact(query) { isCurrent(turn) && settings.personalAnswers } ?:
+                        PersonalAssistant.answer(api,query,current,today) { prompt,system ->
+                            if (!isCurrent(turn) || !settings.personalAnswers) null else
+                                AiClient.noteCompletion(key,settings.baseUrl,settings.model,prompt,system,550,turn.requests)
+                        }
+                    }
+                } catch (_:Exception) {
+                    return failure(turn,"暂时查不到档案，请稍后再问。")
+                }
+                if (settings.personalAnswers) localAnswer(turn,answer ?: Finding("档案里没查到。","个人记忆库"))
+                else failure(turn,"记忆库回答已关闭。")
+                return
+            }
+            IntentRoute.WEB -> if (!settings.webSearch) return failure(turn,"联网搜索已关闭。")
+        }
+        val query=Conversation.query(turn.web?.query,text,true)
+        if (!Conversation.permitsWeb(query)) return failure(turn,"请只说要查的公开内容。")
+        val continuing=query!=text
+        if (!continuing) turn.history=emptyList()
+        turn.lookup=null
+        turn.finding=null
+        turn.publicQuestion=true
         val feeder = AnswerFeeder(turn)
-        fun answer(webResults: List<WebSearchClient.Result>, decide:Boolean): AiClient.Outcome? {
+        fun answer(webResults: List<WebSearchClient.Result>): AiClient.Outcome? {
             if (!isCurrent(turn)) return null
             AssistantBus.update { it.copy(hint = "正在回答…") }
             updateNotification("正在回答…")
@@ -1222,11 +1392,11 @@ class XiaojiService : Service() {
                 apiKey = key,
                 baseUrl = settings.baseUrl,
                 model = settings.model,
-                userText = text,
-                related = related,
+                userText = if (continuing) "$text（本次检索条件：$query）" else text,
+                related = emptyList(),
                 recent = turn.history,
                 webResults = webResults,
-                requests = turn.requests, allowSearch = decide,
+                requests = turn.requests,
                 isCancelled = { !isCurrent(turn) },
                 hooks = object : AiClient.Hooks {
                     override fun onFirstToken() {
@@ -1236,7 +1406,7 @@ class XiaojiService : Service() {
                     }
 
                     override fun onAnswerDelta(delta: String) {
-                        if (!isCurrent(turn)) return
+                        if (!isCurrent(turn) || feeder.brief) return
                         AssistantBus.update {
                             it.copy(
                                 reply = it.reply + delta,
@@ -1248,35 +1418,24 @@ class XiaojiService : Service() {
                 }
             )
         }
-        var stage = "AI"
+        var stage = "联网搜索"
         val outcome = try {
-            val first = if (needWeb) null else answer(emptyList(), route == WebRoute.Decide)
-            if (needWeb || first?.action == AiClient.Outcome.Action.SEARCH) {
-                if (!isCurrent(turn)) return
-                if (!settings.webSearch || !continuing && route == WebRoute.Off) return failure(turn,"联网搜索已关闭。")
-                stage = "联网搜索"
-                turn.trace?.step(if (needWeb) "请求联网检索" else "AI 决定联网检索")
-                AssistantBus.update { it.copy(hint="正在查资料…") }
-                if (speaker.isReady && canPlay(turn)) speaker.speak("我查一下", { canPlay(turn) })
-                turn.webTopic = if (continuing) topic else text
-                val results = WebSearchClient.search(key,settings.baseUrl,query,requests=turn.requests)
-                if (!isCurrent(turn)) return
-                turn.searchDoneAt = SystemClock.elapsedRealtime()
-                publishTiming(turn)
-                turn.trace?.step("联网检索 ${results.size} 条")
-                if (results.isEmpty()) return failure(turn,"已联网，但没有找到相关结果。")
-                val source = results.take(3).joinToString("\n") { item ->
-                    val host = runCatching { java.net.URL(item.url).host }.getOrDefault("")
-                    "$host · ${item.title.take(32)} · ${item.dateText}"
-                }
-                AssistantBus.update { it.copy(source=source) }
-                stage = "AI"
-                turn.firstTokenAt=0L
-                answer(results,false)
-            } else {
-                turn.webTopic = null
-                first
+            AssistantBus.update { it.copy(hint="正在查资料…") }
+            turn.web = WebContext(query)
+            val results = WebSearchClient.search(key,settings.baseUrl,query,requests=turn.requests,fresh=true)
+            if (!isCurrent(turn)) return
+            turn.searchDoneAt = SystemClock.elapsedRealtime()
+            publishTiming(turn)
+            turn.trace?.step("联网检索 ${results.size} 条")
+            if (results.isEmpty()) return failure(turn,"已联网，但没有找到相关结果。")
+            val source = results.take(3).joinToString("\n") { item ->
+                val host = runCatching { java.net.URL(item.url).host }.getOrDefault("")
+                "$host · ${item.title.take(32).replace('\n', ' ')} · ${item.dateText.replace('\n', ' ')}"
             }
+            turn.web = WebContext(query, source)
+            stage = "AI"
+            turn.firstTokenAt=0L
+            answer(results)
         } catch (error:Exception) {
             return failure(turn, stage+" · "+networkFailure(error))
         }
@@ -1284,21 +1443,15 @@ class XiaojiService : Service() {
         if (outcome == null) return failure(turn,"AI 没有返回有效回答，请稍后再试。")
         when (outcome.action) {
             AiClient.Outcome.Action.SEARCH -> failure(turn,"没有得到有效的联网回答。")
-            AiClient.Outcome.Action.RECORD -> {
-                turn.trace?.step(if(askOnly) "AI 判定记事，但追问未明确要求保存" else "AI 判定记事",
-                    reply=if(askOnly) "没有保存。如果要记录，请说「记一下」。" else null)
-                if (askOnly || turn.webTopic!=null) {
-                    AssistantBus.update { it.copy(reply="没有保存。如果要记录，请说「记一下」。") }
-                    main.post { goIdle(turn) }
-                } else appendRecordNow(turn, outcome.text, text, successSpoken = "已记录")
-            }
+            AiClient.Outcome.Action.RECORD ->
+                localAnswer(turn,Finding("没听清你的问题。",""),retain=false)
             AiClient.Outcome.Action.ANSWER -> {
-                turn.trace?.step("AI 回答",reply=outcome.text)
-                if(remember) dialogue.answered(SystemClock.elapsedRealtime(),text,outcome.text,null)
+                val reply = if (feeder.brief) AnswerStyle.spoken(turn.input,outcome.text,continuation=everydayFollow) else outcome.text
+                turn.trace?.step("AI 回答",reply=reply)
                 turn.lookup=null
                 turn.finding=null
-                turn.history = if (related.isEmpty()) (turn.history + (text to outcome.text)).takeLast(3) else emptyList()
-                feeder.finish(outcome.text) { afterAnswer(turn) }
+                turn.history = (turn.history + (text to reply)).takeLast(3)
+                feeder.finish(reply) { afterAnswer(turn) }
             }
         }
     }
@@ -1309,9 +1462,11 @@ class XiaojiService : Service() {
     private inner class AnswerFeeder(private val turn: Turn) {
         private val buffer = StringBuilder()
         private var started = false
+        // Buffer short factual answers so streaming cannot speak the extra sentences first.
+        val brief = !AnswerStyle.detailed(turn.input) && !turn.readAnswer
 
         fun feed(delta: String) {
-            if (delta.isEmpty() || turn.readAnswer || !canPlay(turn)) return
+            if (brief || delta.isEmpty() || turn.readAnswer || !canPlay(turn)) return
             buffer.append(delta)
             flush(force = false)
         }
@@ -1376,143 +1531,53 @@ class XiaojiService : Service() {
         }
     }
 
-    /**
-     * 明确要求记事时先保存原文。后台润色前进程退出也可恢复，
-     * 用户不用等大模型往返。
-     */
-    private fun fastRecord(turn: Turn, text: String, key: String) {
+    private fun saveNote(turn:Turn, payload:String) {
         if (!isCurrent(turn)) return
-        AssistantBus.update {
-            it.copy(phase = Phase.THINKING, hint = "记录中", userText = text)
+        val record=runCatching { store.enqueue(payload) }.getOrElse {
+            return failure(turn,"暂存失败，没有记下。")
         }
-        updateNotification("正在记录…")
-
-        val readBack=settings.speakContent
-        val ackDone = AtomicBoolean(false)
-        val storeDone = AtomicBoolean(false)
-        val finishing = AtomicBoolean(false)
-        val storedContent = java.util.concurrent.atomic.AtomicReference("")
-        fun maybeFinish() {
-            if (!ackDone.get() || (readBack && !storeDone.get())) return
-            if (!finishing.compareAndSet(false, true)) return
-            main.post {
-                if (!isCurrent(turn)) return@post
-                if (readBack) {
-                    // 用户开了「念出记录内容」：先把内容念完再回待命
-                    say(turn, storedContent.get()) { afterAnswer(turn) }
-                } else {
-                    afterAnswer(turn)
-                }
-            }
+        turn.history=emptyList()
+        turn.personalTopic=null
+        turn.web=null
+        turn.lookup=Lookup("event",focus=record.id)
+        turn.finding=null
+        val spoken=when {
+            !store.configured -> "已暂存，请绑定记忆库。"
+            !hasNetwork() -> "已暂存。"
+            else -> "已记下。"
         }
+        AssistantBus.update { it.copy(phase=Phase.SPEAKING,recordId=record.id,hint="已记下，待同步",
+            reply=record.content,replySeq=System.currentTimeMillis()) }
+        turn.trace?.step("手机已暂存",reply=spoken)
+        say(turn,if(settings.speakContent) spoken+record.content else spoken) { afterAnswer(turn) }
+        ioExecutor.execute { runCatching { store.flushOutbox() } }
+    }
 
-        val staged = stageRecord(turn, text, text) ?: return
-        turn.trace?.step("已在手机暂存",reply="已暂存")
-        AssistantBus.update { it.copy(recordId = staged.id, reply = staged.content) }
-        say(turn, "已暂存") {
-            ackDone.set(true)
-            maybeFinish()
-        }
-
+    // Never restart the microphone or interrupt a newer utterance for a late result.
+    private fun afterUpload(record:VoiceRecord,note:SmartNote.Prepared) {
+        AssistantBus.update { if(it.recordId==record.id) it.copy(reply=record.content,hint="已同步") else it }
+        val phrase=NoteMeaning.candidate(note.body,note.unclear) ?: return
+        fun relevant()=settings.followUp && settings.personalAnswers && settings.aiCategories &&
+            currentTurn?.lookup?.focus==record.id && record.id==store.recentTarget()?.id
+        if (!relevant()) return
         ioExecutor.execute {
-            val polished = runCatching {
-                AiClient.polishText(key, settings.baseUrl, settings.model, text)
-            }.getOrNull()?.takeIf { it.isNotBlank() }
-
-            val content = polished ?: text
-            storedContent.set(content)
-            val result = runCatching { store.finish(staged, polished) }
-                .onFailure { turn.trace?.step("整理提交失败，待核对 · "+it.javaClass.simpleName) }
-                .getOrNull()
-
-            if (result != null) {
-                indexRecord(result.record)
-                val spoken = uploadStatus(result)
-                turn.trace?.step(spoken+" · 保存内容「"+result.record.content+"」"+
-                    if(polished==null) " · 保留原文" else " · 已整理",reply=if(readBack) "已暂存，$content" else null)
-                if (isCurrent(turn)) {
-                    AssistantBus.update {
-                        it.copy(
-                            phase = Phase.SPEAKING,
-                            hint = spoken,
-                            reply = content,
-                            replySeq = System.currentTimeMillis()
-                        )
+            runCatching {
+                val api=LibraryApi(MemoryClient(this))
+                val entries=api.find(record.content,"answer").rows.mapIndexed { i,row -> row.entry(i) }
+                val question=NoteMeaning.check(record,phrase,entries,java.time.LocalDate.now(Recall.zone)) {
+                    if (relevant()) AiClient.noteCompletion(settings.apiKey,settings.baseUrl,settings.model,it,NoteMeaning.prompt,80)
+                    else null
+                } ?: return@runCatching
+                main.post {
+                    val next=currentTurn ?: return@post
+                    if (relevant() && next.followUp && mode==Mode.LISTENING && !speechStarted &&
+                        question.matches(store.recentTarget())) {
+                        next.noteQuestion=question
+                        AssistantBus.update { it.copy(hint=question.ask,reply=record.content+"\n"+question.ask) }
                     }
-                    updateNotification(spoken)
                 }
             }
-            storeDone.set(true)
-            maybeFinish()
         }
-    }
-
-    private fun stageRecord(turn: Turn, content: String, raw: String): VoiceRecord? =
-        runCatching { store.stage(content, raw) }.onSuccess { note ->
-            turn.history=emptyList()
-            turn.lookup=Lookup("event",focus=note.id)
-            turn.finding=null
-            if(isCurrent(turn) && settings.followUp && settings.localMemory)
-                dialogue.note(SystemClock.elapsedRealtime(),note.id)
-            turn.trace?.step("已写入手机 · "+note.id.take(8))
-        }.getOrElse {
-            turn.trace?.step("暂存失败 · "+it.javaClass.simpleName,reply="没有保存成功")
-            if (isCurrent(turn)) {
-                AssistantBus.update { it.copy(reply = "暂存失败，请检查手机存储空间") }
-                say(turn, "没有保存成功", ok = false) { goIdle(turn) }
-            }
-            null
-        }
-    private fun appendRecordNow(
-        turn: Turn,
-        content: String,
-        raw: String,
-        successSpoken: String
-    ) {
-        // 保存前最后一道检查：没有信息量的内容不写、不播报
-        if (isMeaningless(content)) {
-            Log.i(TAG, "待保存的记录没有有效内容，静默丢弃")
-            dropSilently(turn)
-            return
-        }
-        val record = stageRecord(turn, content, raw) ?: return
-        AssistantBus.update { it.copy(recordId = record.id, reply = record.content) }
-        val result = store.finish(record)
-        indexRecord(result.record)
-        if (!isCurrent(turn)) return
-        replyRecord(turn, result, successSpoken)
-    }
-
-    private fun uploadStatus(result: AppendResult): String = when {
-        result.uploaded -> Journal.acknowledgement(result.record)
-        result.notConfigured -> "设备尚未绑定，已暂存"
-        else -> "已暂存，稍后自动重试"
-    }
-
-    private fun replyRecord(turn: Turn, result: AppendResult, successSpoken: String) {
-        if (!isCurrent(turn)) return
-        val record = result.record
-        val spoken = when {
-            result.uploaded -> if(record.type=="记录") successSpoken else Journal.acknowledgement(record)
-            result.notConfigured -> "设备尚未绑定，已暂存"
-            else -> "已暂存，稍后自动重试"
-        }
-        val feedback=Insights.feedback(record,settings)
-        if (!isCurrent(turn)) return
-        val detail=listOf(record.content,feedback).filter { it.isNotBlank() }.joinToString("\n")
-        AssistantBus.update {
-            it.copy(
-                phase = Phase.SPEAKING,
-                hint = spoken,
-                reply = detail,
-                replySeq = System.currentTimeMillis()
-            )
-        }
-        updateNotification(spoken)
-        toast(spoken)
-        val toSpeak = if (settings.speakContent) "$spoken，$detail" else spoken
-        turn.trace?.step("$spoken · 保存内容「${record.content}」",reply=toSpeak)
-        say(turn, toSpeak) { afterAnswer(turn) }
     }
 
     private fun hasNetwork(): Boolean {
@@ -1809,7 +1874,6 @@ class XiaojiService : Service() {
         runCatching { asrExecutor.awaitTermination(1500, TimeUnit.MILLISECONDS) }
         runCatching { speaker.release() }
         runCatching { engine.release() }
-        runCatching { vectors.close() }
         runCatching { tone?.release() }
         tone = null
         runCatching { wakeLock?.release() }

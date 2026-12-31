@@ -1,7 +1,7 @@
 package com.incxy.xiaoji
 
 internal data class Revision(val version: Int, val at: String, val body: String)
-internal data class Edit(val mode: String, val text: String = "")
+data class Edit(val mode: String, val text: String = "")
 internal data class EditResult(val message: String, val saved: Boolean, val removed: Boolean = false)
 internal class JournalRejected(val status: Int) : Exception()
 
@@ -34,7 +34,7 @@ internal object Journal {
         return prompt.copy(text=content)
     }
 
-    // Keep numeric and structured notes out of the general chat and polishing prompts.
+    // Keep numeric and structured notes out of the general chat prompts.
     private val tag=Regex("^(?:帮我)?(?:记一下|记录一下|记录|记下|存一下|记一记|补记)?[，,：: ]*(?:(?:今天|昨天|前天)?(?:早上|早晨|今早|晨起)?(?:我的|我)?(?:体重|腰围|称了|称重|早饭|早餐|午餐|午饭|晚饭|晚餐|训练内容)|(?:灵感|工作|项目|随记|个人档案)[，,：: ]|(?:给|为)我的个人档案(?:新增|添加|补充))")
     fun structured(input:String) = tag.containsMatchIn(input) &&
         !Regex("什么|多少|[吗呢？?]|变化|情况|几次|几天|几斤|几公斤|怎么样|如何|有没有|哪里|为何|为什么|比上|对比|计划|应该|明天").containsMatchIn(input)

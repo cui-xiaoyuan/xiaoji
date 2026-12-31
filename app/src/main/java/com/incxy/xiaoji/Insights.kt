@@ -17,7 +17,7 @@ internal object Insights {
         if(Regex("什么时候|几点|哪天|有没有喝|有没有抽|上次.*时间|刚才.*说|怎么改善|应该|建议").containsMatchIn(q)) return null
         val ask=typed || Recall.asks(q) || q.endsWith("呢") || inquiry.containsMatchIn(q)
         if(q in setOf("个人画像","我的个人画像","查看个人画像","我的长期画像","你对我的了解","你了解我的哪些习惯") ||
-            ask && Regex("我的身体限制|我的身体情况|我的训练条件|我的生活习惯|我的偏好|我的关注重点|我的目标").containsMatchIn(q))
+            ask && Regex("我(?:现在|目前|当前)?的(?:身体限制|身体情况|训练条件|生活习惯|偏好|关注重点|目标)").containsMatchIn(q))
             return Lookup("portrait",keyword=listOf("身体限制","身体情况","训练条件","生活习惯","偏好","关注重点","目标").firstOrNull { it in q }.orEmpty())
         val report=periodReport.containsMatchIn(q) && (date!=null || Regex("日报|周报|月报|最近|近况|从.*开始").containsMatchIn(q)) &&
             !Regex("项目|工作|新闻|计划|随记|文章|灵感|日记|怎么做").containsMatchIn(q)
@@ -206,6 +206,7 @@ internal object Insights {
             lines.add("工作、项目和随记共 ${events.size} 条。最近一条是「${events.last().second.body.take(38)}」。")
             events.takeLast(3).forEach { (_,e) -> details.add(e.proof(e.title,e.body)) }
         } else missing.add("工作与随记")
+        CategoryRecall.summary(data.rows, range, details)?.let { lines.add(it) }
         val intro=if(since) "从最早的训练记录 ${range.start} 算起，" else ""
         val text=if(lines.isEmpty()) "这段时间没有可汇总的明确记录。可以先记一项今天的实际情况。" else {
             val tip=data.relevantHint().ifBlank { advice.firstOrNull() ?: "下次继续用相同单位记录，方便跨期比较。" }

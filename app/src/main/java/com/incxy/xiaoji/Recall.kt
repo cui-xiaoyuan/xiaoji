@@ -88,12 +88,13 @@ internal object Recall {
         val date=Dates.parse(q,now)
         val whenOnly=q.replace(Regex("^(那么|再看|换成|那就|那)|呢$"),"")
         if (previous!=null && date!=null && Regex("^(?:最近|过去|近)?(?:[上这本前昨今去个一二两三四五六七八九十半0-9]+)(?:年|个月|月|周|星期|天|月[0-9]+[日号])$").matches(whenOnly))
-            return previous.copy(dates=date,focus=if(previous.topic=="insight" && previous.keyword=="lift") previous.focus else "",recent=false,offset=0)
+            return previous.copy(dates=date,focus=if(previous.topic=="category" || previous.topic=="insight" && previous.keyword=="lift") previous.focus else "",recent=false,offset=0)
         val search=Regex("^(?:帮我|给我)?(?:搜一下记忆|搜索记忆|查一下记忆|查记忆|找一下记录|搜索记录|查一下记录)").find(q)
         if (search!=null) {
             val term=q.removePrefix(search.value).removePrefix("关于").removeSuffix("的记录")
             return if (term.length>=2) Lookup("all",keyword=term) else Lookup("clarify")
         }
+        CategoryRecall.plan(q,date,previous,typed)?.let { return it }
         Insights.plan(q,date,previous,now,typed)?.let { return it }
         EventRecall.plan(q,date,previous)?.let { return it }
         val ask=typed || asks(input) || previous!=null && (q.startsWith("那") || date!=null)
@@ -142,6 +143,7 @@ internal object Recall {
     private val done=Regex("已完成|完成了|已训练|练了|打卡|[0-9一二三四五六七八九十两]+\\s*(组|次|分钟|公里|千米)|[×xX*]\\s*\\d+")
     fun answer(query:Lookup,rows:List<Entry>):Finding {
         if (query.topic=="insight" || query.topic=="portrait") return Insights.answer(query,rows)
+        if (query.topic=="category") return CategoryRecall.answer(query,rows)
         if (query.topic=="event") return EventRecall.answer(query,rows,System.currentTimeMillis())
         val (topic,dates,key,count)=query
         if (topic=="clarify") return Finding("请再说一次要查的日期或关键词。","")

@@ -23,7 +23,8 @@ data class VoiceRecord(
     val id: String = UUID.randomUUID().toString(),
     val serverId: String = "",
     val version: Int = 0,
-    val canUndo: Boolean = false
+    val canUndo: Boolean = false,
+    val classification: TaggedNote? = null
 )
 
 data class Notebook(
@@ -64,17 +65,7 @@ class RecordStore(
         internal fun synced(before:Map<String,Int>) = synchronized(guard) {
             before.forEach { (id,v) -> if (changes[id]==v) changes.remove(id) }
         }
-        internal fun recall(plan:Lookup,now:Long=System.currentTimeMillis()):Finding {
-            val (rows, book, writes) = synchronized(guard) {
-                Triple(LocalMemory.entries, state.value, changes.toMap())
-            }
-            val merged=EventRecall.merge(rows,book,writes.keys,writes.filterValues { it<0 }.keys)
-            val result=if(plan.topic=="event") EventRecall.answer(plan,merged,now) else Recall.answer(plan,merged)
-            return if (LocalMemory.available || result.items.isNotEmpty()) result else
-                Finding("本地副本还没准备好，暂时查不到。","")
-        }
         private var database: SQLiteDatabase? = null
-        private val preparing = mutableSetOf<String>()
         private val refreshing = Any()
         private var lastId:String? = null
         private var lastAt=0L
@@ -95,6 +86,12 @@ class RecordStore(
             .apply {
                 rawQuery("PRAGMA secure_delete=ON",null).use { it.moveToFirst() }
                 execSQL("CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY, ts INTEGER NOT NULL, body TEXT NOT NULL, raw TEXT NOT NULL)")
+                val columns=rawQuery("PRAGMA table_info(pending)",null).use { c ->
+                    buildSet { while (c.moveToNext()) add(c.getString(1)) }
+                }
+                // Existing rows may already have reached the server. Never rewrite them.
+                if ("draft" !in columns) execSQL("ALTER TABLE pending ADD COLUMN draft INTEGER NOT NULL DEFAULT 0")
+                if ("prepared" !in columns) execSQL("ALTER TABLE pending ADD COLUMN prepared TEXT")
                 database = this
             }
     }
@@ -170,51 +167,79 @@ class RecordStore(
 
     fun saveNote(text: String): VoiceRecord {
         require(text.isNotBlank() && text.length <= 16000)
-        return insert(text, text, needsFinish = false)
+        return stage(text, text)
     }
 
-    fun stage(text: String, raw: String) = insert(text, raw, needsFinish = true)
+    internal fun enqueue(text:String):VoiceRecord {
+        require(text.isNotBlank() && text.length<=16000)
+        return stage(text,text,true)
+    }
 
-    private fun insert(text: String, raw: String, needsFinish: Boolean): VoiceRecord = synchronized(guard) {
+    fun stage(text: String, raw: String, draft:Boolean=false): VoiceRecord = synchronized(guard) {
         val now = System.currentTimeMillis()
         val record = VoiceRecord(formatTime(now),now,text.trim(),raw.trim())
         db().insertOrThrow("pending",null,ContentValues().apply {
-            put("id",record.id); put("ts",now); put("body",record.content); put("raw",record.raw)
+            put("id",record.id); put("ts",now); put("body",record.content); put("raw",record.raw); put("draft",if(draft) 1 else 0)
         })
-        if (needsFinish) preparing.add(record.id)
         touch(record.id)
         publish(listOf(record) + all(), state.value.pendingIds + record.id)
         record
     }
 
-    fun finish(original: VoiceRecord, polished: String? = null): AppendResult {
-        val record = synchronized(guard) {
-            try {
-                if (polished.isNullOrBlank()) original else {
-                    val updated=original.copy(content=polished.trim())
-                    check(db().update("pending",ContentValues().apply { put("body",updated.content) },
-                        "id=?",arrayOf(original.id))==1)
-                    publish(listOf(updated)+all())
-                    updated
-                }
-            } finally {
-                preparing.remove(original.id)
-            }
-        }
-        val sent = configured && online() && runCatching { deliver(record) }.getOrDefault(false)
-        return AppendResult(all().find { it.id==record.id } ?: record,sent,!configured)
+    fun finish(record: VoiceRecord): AppendResult {
+        val sent = runCatching { configured && online() && deliver(record) }.getOrDefault(false)
+        return AppendResult(all().find { it.id == record.id } ?: record, sent, !configured)
     }
 
-    private fun deliver(record: VoiceRecord): Boolean = synchronized(uploading) {
-        if (android.database.DatabaseUtils.queryNumEntries(db(),"pending","id=?",arrayOf(record.id))==0L)
-            return@synchronized true
-        val confirmed=client.commit(record)
+    internal var prepareDraft:(String)->SmartNote.Prepared = { text ->
+        val settings=Settings(app)
+        val note=SmartNote.prepare(text,settings.aiCategories) { body ->
+            AiClient.noteCompletion(settings.apiKey,settings.baseUrl,settings.model,body,SmartNote.prompt,1400)
+        }
+        if (note.organized && !settings.aiCategories) SmartNote.prepare(text,false) { null } else note
+    }
+    internal var onOrganized: ((VoiceRecord,SmartNote.Prepared)->Unit)? = null
+
+    // Multiple screens and the service may flush the same snapshot. Read the authoritative
+    // body under the upload lock. AI and HTTP never hold the lock needed to enqueue a note.
+    private fun deliver(queued: VoiceRecord): Boolean = synchronized(uploading) {
+        val id=queued.id
+        val (record,draft,metadata)=db().rawQuery("SELECT body,raw,draft,prepared FROM pending WHERE id=?",arrayOf(id)).use { c ->
+            if (!c.moveToFirst()) return@synchronized true
+            Triple(queued.copy(content=c.getString(0),raw=c.getString(1)),c.getInt(2)==1,c.getString(3))
+        }
+        val prepared=if (draft) prepareDraft(record.content) else metadata?.let {
+            runCatching {
+                val json=org.json.JSONObject(it)
+                SmartNote.Prepared(record.content,MemoryTags.fromServer(record.content,json) ?: MemoryTags.local(record.content),
+                    json.optBoolean("organized"),json.optString("unclear"))
+            }.getOrNull()
+        }
+        val ready=if (prepared==null) record else record.copy(content=prepared.body,raw=prepared.body)
+        // Freeze both fields atomically BEFORE the first network write, including on a lost ACK.
+        if (draft) synchronized(guard) {
+            check(db().update("pending",ContentValues().apply {
+                put("body",ready.content); put("raw",ready.raw); put("draft",0)
+                val note=requireNotNull(prepared)
+                put("prepared",org.json.JSONObject().put("tags",MemoryTags.encode(ready.content,note.tags))
+                    .put("origin",note.tags.source.name).put("revision",0)
+                    .put("organized",note.organized).put("unclear",note.unclear).toString())
+            },"id=? AND draft=1",arrayOf(id))==1)
+            publish(all().map { if(it.id==id) ready else it })
+        }
+        val confirmed=client.commit(ready)
         synchronized(guard) {
-            changes[record.id]=confirmed.version
-            db().delete("pending","id=?",arrayOf(record.id))
-            publish(all().map { if (it.id==record.id) confirmed else it },state.value.pendingIds-record.id)
+            changes[id]=confirmed.version
+            db().delete("pending","id=?",arrayOf(id))
+            publish(all().map { if (it.id==id) confirmed else it },state.value.pendingIds-id)
         }
         if (client is MemoryClient) LocalMemory.refresh(app)
+        if (prepared!=null && confirmed.version==1) {
+            runCatching { onOrganized?.invoke(confirmed,prepared) }
+            if (client is MemoryClient) runCatching {
+                saveTags(confirmed,if (Settings(app).aiCategories) prepared.tags else MemoryTags.local(confirmed.content))
+            }
+        }
         true
     }
 
@@ -225,18 +250,42 @@ class RecordStore(
 
     internal fun revisions(record:VoiceRecord) = (client as MemoryClient).revisions(record)
 
+    private fun applyRevision(record: VoiceRecord, updated: VoiceRecord?) {
+        synchronized(guard) {
+            publish(all().mapNotNull { if (it.id == record.id) updated else it })
+            changes[record.id] = updated?.version ?: -1
+            touch(updated?.id)
+        }
+        if (client is MemoryClient) LocalMemory.refresh(app)
+    }
+
+    internal fun saveTags(record: VoiceRecord, note: TaggedNote): Boolean = synchronized(refreshing) {
+        if (record.version <= 0 || record.serverId.isBlank() || note.tags.isEmpty() ||
+            all().none { it == record }) return@synchronized false
+        val saved = try { (client as MemoryClient).saveTags(record,note) }
+            catch (_: Exception) { return@synchronized false }
+        synchronized(guard) {
+            publish(all().map { if (it == record) it.copy(classification = saved) else it })
+        }
+        true
+    }
+
+    internal fun classifySaved(record: VoiceRecord, settings: Settings, auto: Boolean = false): Boolean {
+        if (record.version <= 0 || record.classification?.source == TagSource.User) return false
+        val ai = if (settings.aiCategories && MemoryTags.canSend(record.content)) {
+            AiClient.classify(settings, record.content)?.let { MemoryTags.verified(record.content, it.items) }
+        } else null
+        val note = ai?.takeIf { settings.aiCategories } ?: if (auto) MemoryTags.local(record.content) else return false
+        return saveTags(record, note)
+    }
+
     internal fun revise(record:VoiceRecord,edit:Edit):EditResult = synchronized(refreshing) {
         if (record.version<1 || record.serverId.isBlank() || record.id in state.value.pendingIds)
             return@synchronized EditResult("这条记录还没同步，稍后再改。",false)
         if (!online()) return@synchronized EditResult("当前离线，没有提交修改。",false)
         try {
-            val updated=(client as MemoryClient).revise(record,edit)
-            synchronized(guard) {
-                publish(all().mapNotNull { if (it.id==record.id) updated else it })
-                changes[record.id]=updated?.version ?: -1
-                touch(updated?.id)
-            }
-            LocalMemory.refresh(app)
+            val updated=client.revise(record,edit)
+            applyRevision(record, updated)
             val status=when {
                 updated==null -> "已撤销这条新增记录"
                 edit.mode=="undo" -> "已恢复到修改前"
@@ -247,7 +296,7 @@ class RecordStore(
         } catch (e:JournalRejected) {
             if (e.status==409) {
                 runCatching { refresh(full=true) }
-                LocalMemory.refresh(app)
+                if (client is MemoryClient) LocalMemory.refresh(app)
             }
             val status=when(e.status) {
                 409 -> "记录已被修改，请核对最新版本后再试。"
@@ -260,49 +309,15 @@ class RecordStore(
         }
     }
 
-    fun flushOutbox(): Int {
+    fun flushOutbox(): Int = synchronized(uploading) {
         if (!configured || !online()) return 0
-        val ready = synchronized(guard) { pending().filterNot { it.id in preparing } }
+        val ready = synchronized(guard) { pending() }
         var sent = 0
         for (record in ready) {
             if (!runCatching { deliver(record) }.getOrDefault(false)) break
             sent++
         }
         return sent
-    }
-
-    /** 中文检索：把查询和记录都拆成相邻两字组合，按重合度打分 */
-    fun search(query: String, limit: Int = 6): List<VoiceRecord> {
-        val q = normalize(query)
-        if (q.length < 2) return emptyList()
-        val grams = bigrams(q)
-        if (grams.isEmpty()) return emptyList()
-
-        val scored = all().mapNotNull { record ->
-            val text = normalize(record.content + record.raw)
-            val rg = bigrams(text)
-            val hit = grams.count { it in rg }
-            val score = hit.toFloat() / grams.size
-            if (score >= 0.18f) record to score else null
-        }
-        return scored.sortedWith(
-            compareByDescending<Pair<VoiceRecord, Float>> { it.second }
-                .thenByDescending { it.first.timestamp }
-        )
-            .take(limit)
-            .map { it.first }
-    }
-
-    private fun normalize(text: String): String =
-        text.lowercase().filter { it.isLetterOrDigit() }
-
-    private fun bigrams(s: String): Set<String> {
-        if (s.length < 2) return if (s.isEmpty()) emptySet() else setOf(s)
-        val out = HashSet<String>()
-        for (i in 0 until s.length - 1) {
-            out.add(s.substring(i, i + 2))
-        }
-        return out
     }
 
 }

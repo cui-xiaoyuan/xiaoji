@@ -31,6 +31,22 @@ class RenderTest {
         Entry("demo03","voice",today.toString(),"","","个人画像，偏好，喜欢简短的回答",emptyMap(),1,false,3),
         Entry("demo04","voice",today.toString(),"","","个人画像，关注重点，作息",emptyMap(),1,false,4),
         Entry("demo05","voice",today.toString(),"","","个人画像，训练条件，在家练习",emptyMap(),1,false,5)),today)
+    private val reviewExample=listOf(
+        PortraitChange("偏好",PortraitSource("old",1,"2026-10-03","喜欢喝咖啡"),"不喜欢喝咖啡",
+            "新说法与当前画像可能不一致",listOf(PortraitSource("n",1,"2026-11-05","我现在不喜欢喝咖啡了")),true),
+        PortraitChange("生活习惯",null,"晚饭后散步","最近有 3 天提到同一件事",
+            listOf(5,3,2).map { PortraitSource("n$it",1,"2026-11-0$it","晚饭后散步了半小时") },false))
+    @Test fun reviewPage() = render("portrait-review") {
+        InsightPanel(Settings(androidx.compose.ui.platform.LocalContext.current),{},
+            Finding("偏好 · 喜欢喝咖啡\n训练条件 · 在家练习","示例"),"画像",reviewExample)
+    }
+    @Test @Config(qualifiers = "w320dp-h640dp-xhdpi")
+    fun reviewSmall() = render("portrait-review-small") {
+        InsightPanel(Settings(androidx.compose.ui.platform.LocalContext.current),{},Insights.portrait(sample),"画像",reviewExample.reversed())
+    }
+    @Test fun reviewHome() = render("portrait-review-home") {
+        AssistantScreen(AssistantSnapshot(phase = Phase.IDLE),notes,true,{},{},{},{},reviewCount=2)
+    }
     @Test fun insightPage() = render("insights") {
         InsightPanel(Settings(androidx.compose.ui.platform.LocalContext.current),{},
             Insights.report(sample,Dates(today.minusDays(today.dayOfWeek.value-1L),today)))
@@ -65,14 +81,12 @@ class RenderTest {
         Page("唤醒历史",{}) {
             WakeCard(WakeLog("test","a2f497",1770000000000,"连续追问","大肥鱼，我是什么时候浇的花",
                 "我是什么时候浇的花","2026-02-02 08:12:06 记下的是「正在浇花」。",
-                listOf("+350ms  完成本地语音识别","+355ms  查记忆 · 关键词「浇花」","+359ms  本地处理 · 本机笔记")),true) {}
+                listOf("+350ms  完成本地语音识别","+660ms  AI 意图 · ARCHIVE","+960ms  已回答")),true) {}
         }
     }
 
-    @Test fun recall() = render("recall") {
-        RecallPanel({},Finding("找到了 2 条记录。最近一次提到，备用钥匙放在书房第二个抽屉。","本地记忆 · 备用钥匙",
-            listOf(Evidence("12 月 16 日 · 语音记录","把备用钥匙从玄关挪到了书房的第二个抽屉。","4bb34e68 · v1"),
-                   Evidence("11 月 3 日 · 语音记录","备用钥匙放在玄关。","b92178ec · v1"))))
+    @Test fun typedConversation() = render("typed-conversation") {
+        NotePanel({}) {}
     }
 
     @Test fun editor() = render("journal") {
@@ -104,8 +118,35 @@ class RenderTest {
         AssistantScreen(AssistantSnapshot(phase = Phase.IDLE),notes,true,{},{},{},{},quiet = true)
     }
 
+    private val mixed = VoiceRecord("2026-12-18 20:12", 1,
+        "今天下班晚，没健身，晚上吃了一碗面，最近睡眠质量不太好。", "", id = "demo", version = 1)
+
+    @Test fun library() = render("library") {
+        LibraryPanel({}, LibraryPage(2,listOf(
+            LibraryRow("demo1",1,"voice","个人记录","2026-12-18",mixed.content,emptyMap(),
+                listOf("工作 · 已发生 · 今天下班晚","训练 · 未发生 · 没健身","饮食 · 已发生 · 晚上吃了一碗面")),
+            LibraryRow("demo2",2,"project","项目","2026-12-17","完成了阳台花架的设计。", emptyMap(), emptyList()))))
+    }
+
+    @Test fun categories() = render("categories") {
+        HistoryPanel(RecordStore(androidx.compose.ui.platform.LocalContext.current),
+            Notebook(listOf(mixed)), mapOf(mixed.id to MemoryTags.local(mixed.content).copy(source = TagSource.Model))) {}
+    }
+
+    @Test @Config(qualifiers = "w320dp-h640dp-xhdpi")
+    fun smallCategories() = render("categories-small") {
+        HistoryPanel(RecordStore(androidx.compose.ui.platform.LocalContext.current),
+            Notebook(listOf(mixed)), mapOf(mixed.id to MemoryTags.local(mixed.content))) {}
+    }
+
     @Test fun history() = render("history") {
         HistoryPanel(RecordStore(androidx.compose.ui.platform.LocalContext.current),notes) {}
+    }
+
+    @Test @Config(qualifiers = "w320dp-h640dp-xhdpi")
+    fun voiceNotes() = render("voice-notes") {
+        val settings = Settings(androidx.compose.ui.platform.LocalContext.current)
+        Page("设置", {}) { NotePreferences(settings) }
     }
 
     @Test fun settings() = render("settings") {
@@ -124,7 +165,7 @@ class RenderTest {
     }
 
     @Test fun note() = render("note") {
-        NotePanel(RecordStore(androidx.compose.ui.platform.LocalContext.current), {}, {})
+        NotePanel({}, {})
     }
 
     @Test fun saved() = render("saved") {
@@ -137,6 +178,12 @@ class RenderTest {
     fun answer() = render("answer") {
         AssistantScreen(AssistantSnapshot(phase = Phase.SPEAKING, userText = "备用钥匙在哪里？",
             reply = "备用钥匙在玄关第二个抽屉。".repeat(8)),notes,true,{},{},{},{})
+    }
+
+    @Test fun everydayAnswer() = render("everyday-answer") {
+        AssistantScreen(AssistantSnapshot(phase=Phase.IDLE,userText="蒸玉米从什么时候开始计时？",
+            reply="水开、上汽后开始计时。",source="不应展示的调试来源"),
+            notes,true,{},{},{},{})
     }
 
     @Test fun interrupting() = render("interrupting") {

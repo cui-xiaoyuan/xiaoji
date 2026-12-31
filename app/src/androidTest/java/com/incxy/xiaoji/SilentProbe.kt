@@ -10,16 +10,67 @@ import java.nio.ByteOrder
 class SilentProbe : Instrumentation() {
     private var checkPublicExamples=false
     private var mirrorOnly=false
+    private var assistantOnly=false
+    private var portraitOnly=false
+    private var cachedPortrait=false
     private var recallOnly=false
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
         checkPublicExamples=arguments?.getString("mode")=="public-network-examples"
+        assistantOnly=arguments?.getString("mode")=="assistant-read"
+        cachedPortrait=arguments?.getString("mode")=="portrait-cache"
+        portraitOnly=cachedPortrait || arguments?.getString("mode")=="portrait-read"
         recallOnly=arguments?.getString("mode")=="recall"
         mirrorOnly=arguments?.getString("mode")=="memory"
         start()
     }
 
     override fun onStart() {
+        if (portraitOnly) {
+            // Check the installed scanner against an in-memory snapshot. Never
+            // submit, dismiss, update the vault, or expose a profile or evidence.
+            val result=Bundle()
+            try {
+                val ctx=targetContext
+                check(Settings(ctx).localMemory)
+                val cached=MemoryVault(ctx).read()
+                val snapshot=if (cachedPortrait) cached else cached.pull(MemoryClient(ctx)::syncPage)
+                result.putBoolean("serverChecked",!cachedPortrait)
+                check(snapshot.entries.isNotEmpty())
+                val ignored=ctx.getSharedPreferences("portrait_review",android.content.Context.MODE_PRIVATE)
+                    .getStringSet("kept",emptySet()).orEmpty()
+                val changes=PortraitChanges.scan(snapshot.entries,java.time.LocalDate.now(Recall.zone))
+                    .filterNot { it.token in ignored }
+                result.putInt("pendingCount",changes.size)
+                result.putInt("possibleConflicts",changes.count { it.conflict })
+                result.putBoolean("success",true)
+            } catch (e:Exception) {
+                result.putString("failure",e.javaClass.simpleName)
+            }
+            finish(if (result.getBoolean("success")) -1 else 0,result)
+            return
+        }
+        if (assistantOnly) {
+            // Read-only, empty-result check. Never write a probe row or print personal data.
+            val result=Bundle()
+            try {
+                val client=MemoryClient(targetContext)
+                check(client.connected && client.paired)
+                val page=LibraryApi(client).find(java.util.UUID.randomUUID().toString())
+                check(page.total==0 && page.rows.isEmpty())
+                result.putBoolean("authenticatedLookup",true)
+                val settings=Settings(targetContext)
+                result.putBoolean("modelConfigured",settings.apiKey.isNotBlank())
+                result.putBoolean("categories",settings.aiCategories)
+                result.putBoolean("personalAnswers",settings.personalAnswers)
+                result.putBoolean("followUp",settings.followUp)
+                result.putBoolean("success",true)
+            } catch (e:Exception) {
+                result.putString("failure",e.javaClass.simpleName)
+            }
+            finish(if (result.getBoolean("success")) -1 else 0,result)
+            return
+        }
         if (checkPublicExamples) {
             // Separate opt-in, billable live check. No microphone, no access to notes.
             val settings=Settings(targetContext)

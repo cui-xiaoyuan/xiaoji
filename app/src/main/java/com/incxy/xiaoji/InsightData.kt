@@ -147,17 +147,21 @@ internal class InsightData(input:List<Entry>,val today:LocalDate) {
     private val notes=dated.mapNotNull { (day,e) ->
         if (e.kind=="voice") InsightParser.note(e.body,day)?.let { it to e } else null
     }
+    companion object {
+        val factKeys=setOf("姓名","职业","兴趣爱好","家乡","身高","身体限制","身体情况","训练条件","生活习惯","偏好","目标","关注重点")
+    }
+    private val orderedFacts=notes.filter { it.first.fact!=null }.sortedWith(
+        compareBy<Pair<ParsedNote,Entry>> { it.first.day }.thenBy { it.second.timestamp }.thenBy { it.second.seq })
+    val lastPortrait = orderedFacts.associate { requireNotNull(it.first.fact).first to it.second }
     val facts:Map<String,Pair<String,Entry>> = buildMap {
-        val allowed=setOf("姓名","职业","兴趣爱好","家乡","身高","身体限制","身体情况","训练条件","生活习惯","偏好","目标","关注重点")
-        rows.filter { it.kind=="profile" && it.title in allowed && it.fields["项目"]==it.title }
+        rows.filter { it.kind=="profile" && it.title in factKeys && it.fields["项目"]==it.title }
             .groupBy { it.title }.forEach { (key,group) ->
                 val e=group.singleOrNull() ?: return@forEach
                 val value=e.fields["内容"]?.trim()?.takeIf { it.isNotEmpty() } ?: return@forEach
                 put(key,value to e)
             }
         // A deliberate "个人画像" entry updates one card. Never infer a limitation from ordinary chat.
-        notes.sortedWith(compareBy<Pair<ParsedNote,Entry>> { it.first.day }
-            .thenBy { it.second.timestamp }.thenBy { it.second.seq }).forEach { (note,e) ->
+        orderedFacts.forEach { (note,e) ->
             note.fact?.let { (key,value) ->
                 if(key=="兴趣爱好" && e.title=="兴趣爱好" && containsKey(key)) return@let
                 if(value=="清除") remove(key) else put(key,value to e)

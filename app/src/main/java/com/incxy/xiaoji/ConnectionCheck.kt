@@ -23,8 +23,10 @@ internal object ConnectionCheck {
                 return@buildList
             }
             add("模型 · $model · "+probe {
-                val result = AiClient.processStream(key,host,model,"请只回答数字，一加一等于几？",emptyList(),requests=requests)
-                if (result?.action==AiClient.Outcome.Action.ANSWER && result.text.isNotBlank()) "回答正常" else "未获得回答"
+                val route=IntentRouter.decide("明天天气怎么样","无") {
+                    AiClient.noteCompletion(key,host,model,it,IntentRouter.prompt,16,requests)
+                }
+                if (route==IntentRoute.WEB) "意图识别正常" else "未能确认查询意图"
             })
             add("网页搜索 · "+if (!settings.webSearch) "已关闭" else probe {
                 val results = WebSearchClient.search(key,host,"DeepSeek API 官方文档",1,requests,true)

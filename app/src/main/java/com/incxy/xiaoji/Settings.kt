@@ -78,7 +78,15 @@ class Settings(context: Context) {
         }
         set(value) = sp.edit().putString("model", value.trim()).apply()
 
-    /** 是否把整理结果念出来 */
+    var aiCategories: Boolean
+        get() = sp.getBoolean("ai_categories", false)
+        set(value) = sp.edit().putBoolean("ai_categories", value).apply()
+
+    var personalAnswers: Boolean
+        get() = sp.getBoolean("personal_answers", false)
+        set(value) = sp.edit().putBoolean("personal_answers", value).apply()
+
+    /** 是否念出已保存的内容 */
     var speakContent: Boolean
         get() = sp.getBoolean("speak_content", false)
         set(value) = sp.edit().putBoolean("speak_content", value).apply()

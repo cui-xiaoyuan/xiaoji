@@ -39,7 +39,8 @@ internal fun FeedbackSelector(settings:Settings) {
 }
 
 @Composable
-internal fun InsightPanel(settings:Settings,home:()->Unit,preview:Finding?=null,initial:String="周报") {
+internal fun InsightPanel(settings:Settings,home:()->Unit,preview:Finding?=null,initial:String="周报",
+                          previewChanges:List<PortraitChange> = emptyList()) {
     val context=LocalContext.current
     val activity=context as? ComponentActivity
     DisposableEffect(activity) {
@@ -56,6 +57,8 @@ internal fun InsightPanel(settings:Settings,home:()->Unit,preview:Finding?=null,
         }
     }
     val status by LocalMemory.status.collectAsState()
+    val changes by PortraitReview.pending.collectAsState()
+    val reviews=if (preview!=null) previewChanges else changes
     var tab by remember { mutableStateOf(initial) }
     var offset by remember(tab) { mutableIntStateOf(0) }
     val today=LocalDate.now(Recall.zone)
@@ -65,9 +68,10 @@ internal fun InsightPanel(settings:Settings,home:()->Unit,preview:Finding?=null,
         "周报" -> today.minusDays(today.dayOfWeek.value-1L).minusWeeks(offset.toLong()).let { Dates(it,minOf(today,it.plusDays(6))) }
         else -> today.withDayOfMonth(1).minusMonths(offset.toLong()).let { Dates(it,minOf(today,it.plusMonths(1).minusDays(1))) }
     }
+    val classifications by RecordStore.notebook.collectAsState()
     var finding by remember(tab,offset,status.checked) { mutableStateOf(preview) }
     var expanded by remember(tab,offset) { mutableStateOf(false) }
-    LaunchedEffect(tab,range,status,preview) {
+    LaunchedEffect(tab,range,status,preview,classifications) {
         if(preview!=null) return@LaunchedEffect
         finding=when {
             !settings.localMemory -> Finding("请先在设置里开启本地记忆。","")
@@ -84,6 +88,8 @@ internal fun InsightPanel(settings:Settings,home:()->Unit,preview:Finding?=null,
         Column(Modifier.fillMaxWidth().verticalScroll(scroll).padding(bottom=34.dp),
             verticalArrangement=Arrangement.spacedBy(12.dp)) {
             Segmented(listOf("日报","周报","月报","画像").map { it to it },tab) { tab=it }
+            if (!portrait && reviews.isNotEmpty())
+                GlassButton("查看待确认的画像变化 · ${reviews.size} 项",{tab="画像"},modifier=Modifier.fillMaxWidth())
             if(!portrait) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
                 horizontalArrangement=Arrangement.SpaceBetween) {
                 TextButton(onClick={offset++}) { Text("上一期") }
@@ -94,6 +100,7 @@ internal fun InsightPanel(settings:Settings,home:()->Unit,preview:Finding?=null,
             val value=finding
             val lines=value?.answer?.lines().orEmpty().ifEmpty { listOf("正在核对本机记录…") }
             if(portrait) {
+                PortraitReviewPanel(reviews,preview!=null)
                 val observed=lines.filter { it.startsWith("近30天观察，") }
                 val history=lines.filter { it.startsWith("长期变化，") }
                 if(observed.isNotEmpty()) Highlight("近 30 天观察",observed.first().substringAfter("，"))
@@ -102,7 +109,7 @@ internal fun InsightPanel(settings:Settings,home:()->Unit,preview:Finding?=null,
                 Column(Modifier.fillMaxWidth().glass().padding(18.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
                     Text("明确记录的资料",fontWeight=FontWeight.SemiBold,fontSize=19.sp)
                     lines.filterNot { it in observed || it in history }.forEach { Text(it,fontSize=16.sp,lineHeight=25.sp) }
-                    Text("可说「个人画像，关注重点，睡眠」。同一项按最近一次明确记录更新，观察结果不会改写档案。",
+                    Text("最近 90 天的记录会自动核对。新发现的变化需要你确认，原始记录会保留。",
                         color=XiaojiColors.Sub,fontSize=14.sp,lineHeight=21.sp)
                 }
             } else {

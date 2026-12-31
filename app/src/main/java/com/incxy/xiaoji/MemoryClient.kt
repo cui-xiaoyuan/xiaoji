@@ -10,6 +10,7 @@ interface VoiceRemote {
     val connected: Boolean
     fun append(record: VoiceRecord)
     fun commit(record:VoiceRecord): VoiceRecord { append(record); return record }
+    fun revise(record: VoiceRecord, edit: Edit): VoiceRecord?
     fun list(full: Boolean): List<VoiceRecord>
 }
 
@@ -26,7 +27,7 @@ class MemoryClient(context: Context) : VoiceRemote {
     internal fun syncPage(after: Long, stamp: String) = request(JSONObject()
         .put("action","sync_page").put("after",after).put("stamp",stamp), mirror = true)
 
-    private fun request(body: JSONObject, mirror: Boolean = false): JSONObject {
+    internal fun request(body: JSONObject, mirror: Boolean = false): JSONObject {
         val role = if (mirror) "mirror" else "phone"
         val secret = (if (mirror) mirrorKey else key).readText().trim()
         check(secret.matches(Regex("[0-9a-f]{64}"))) { "设备凭据无效" }
@@ -70,12 +71,12 @@ class MemoryClient(context: Context) : VoiceRemote {
 
     private fun updated(record: VoiceRecord, receipt:JSONObject):VoiceRecord {
         val first=receipt.getJSONArray("changed").getJSONObject(0)
-        return record.copy(serverId=first.getString("id"),version=first.getInt("version"),
+        return record.copy(serverId=first.getString("id"),version=first.getInt("version"),classification=null,
             canUndo=receipt.optBoolean("mobile") && receipt.optString("operation")!="undo",
             type=receipt.optString("category",record.type), content=receipt.optString("summary",record.content))
     }
 
-    internal fun revise(record:VoiceRecord, edit:Edit):VoiceRecord? {
+    override fun revise(record:VoiceRecord, edit:Edit):VoiceRecord? {
         val req=JSONObject().put("action","note_change").put("mode",edit.mode)
             .put("id",record.serverId).put("version",record.version)
             .put("request_id",java.util.UUID.randomUUID().toString())
@@ -93,6 +94,14 @@ class MemoryClient(context: Context) : VoiceRemote {
         }
     }
 
+    internal fun saveTags(record: VoiceRecord, note: TaggedNote): TaggedNote {
+        val response = request(JSONObject().put("action","classify_note")
+            .put("id",record.serverId).put("version",record.version)
+            .put("origin",note.source.name).put("revision",record.classification?.revision ?: 0)
+            .put("tags",MemoryTags.encode(record.content, note)))
+        return requireNotNull(MemoryTags.fromServer(record.content, response))
+    }
+
     override fun list(full: Boolean): List<VoiceRecord> {
         val result = mutableListOf<VoiceRecord>()
         val body = JSONObject().put("action", "voice_page").put("limit", 100)
@@ -105,7 +114,8 @@ class MemoryClient(context: Context) : VoiceRemote {
                 val ts = row.optLong("ts", 0L)
                 result.add(VoiceRecord(RecordStore.formatTime(ts), ts, row.getString("content"),
                     row.optString("raw",""), row.optString("type","记录"), row.getString("id"),
-                    row.optString("rid",""),row.optInt("version",0),row.optBoolean("can_undo")))
+                    row.optString("rid",""),row.optInt("version",0),row.optBoolean("can_undo"),
+                    MemoryTags.fromServer(row.getString("content"),row)))
             }
             if (!full || page.isNull("before")) break
             val next = page.getLong("before")

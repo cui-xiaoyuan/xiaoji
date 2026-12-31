@@ -54,46 +54,24 @@ internal fun Page(title: String, onClose: () -> Unit, actions: @Composable RowSc
 }
 
 @Composable
-internal fun NotePanel(store: RecordStore, onClose: () -> Unit, onSaved: (VoiceRecord) -> Unit) {
+internal fun NotePanel(onClose: () -> Unit, send: (String) -> Unit) {
     var draft by remember { mutableStateOf("") }
-    var writing by remember { mutableStateOf(false) }
-    var failed by remember { mutableStateOf(false) }
-    var confirm by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
     val focus = remember { FocusRequester() }
-    val close = { if (!writing) { if (draft.isBlank()) onClose() else confirm = true } }
-    Page("记一笔", close, actions = {
-        GlassButton(if (writing) "保存中" else "保存", onClick = {
-            if (!writing) {
-                writing = true
-                val text = draft
-                scope.launch {
-                    val item = withContext(Dispatchers.IO) { runCatching { store.saveNote(text) }.getOrNull() }
-                    if (item != null) onSaved(item) else {
-                        failed = true
-                        writing = false
-                    }
-                }
-            }
-        }, primary = true, enabled = !writing && draft.isNotBlank() && draft.length <= 16000)
+    Page("和小记对话", onClose, actions = {
+        GlassButton("发送", onClick = { send(draft.trim()) }, primary = true,
+            enabled = draft.isNotBlank() && draft.length <= 16000)
     }) {
         Column(Modifier.verticalScroll(rememberScrollState())) {
             TextField(draft, { draft = it }, Modifier.fillMaxWidth().glass().focusRequester(focus),
-                placeholder = { Text("想记下什么？") }, readOnly = writing, minLines = 5, maxLines = 10,
+                placeholder = { Text("问问我的近况，或说说今天发生的事") }, minLines = 5, maxLines = 10,
                 textStyle = MaterialTheme.typography.titleMedium.copy(fontSize = 20.sp,lineHeight = 31.sp),
                 colors = fieldColors())
             Spacer(Modifier.height(14.dp))
-            when {
-                failed -> Text("未保存，请检查手机存储空间后重试。",color = XiaojiColors.Error)
-                draft.length > 16000 -> Text("请缩短到 16000 字符以内。",color = XiaojiColors.Error)
-                else -> Hint("按原文保存，不用 AI 润色。手机绑定后会同步到个人记忆库。")
-            }
+            Hint(if (draft.length>16000) "请缩短到 16000 字符以内。" else
+                "AI 会判断该查档案、查网页还是记事。说“记一下”可直接暂存，后台整理上传。")
         }
         LaunchedEffect(Unit) { focus.requestFocus() }
     }
-    if (confirm) AlertDialog(onDismissRequest = { confirm = false }, title = { Text("放弃这条记录？") },
-        confirmButton = { TextButton(onClick = onClose) { Text("放弃",color = XiaojiColors.Error) } },
-        dismissButton = { TextButton(onClick = { confirm = false }) { Text("继续写") } })
 }
 
 @Composable
@@ -103,13 +81,15 @@ internal fun fieldColors() = TextFieldDefaults.colors(
 )
 
 @Composable
-internal fun HistoryPanel(store: RecordStore, book: Notebook, onClose: () -> Unit) {
+internal fun HistoryPanel(store: RecordStore, book: Notebook, preview: Map<String, TaggedNote>? = null,
+                          onClose: () -> Unit) {
     var query by remember { mutableStateOf("") }
     var onlyPending by remember { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(true) }
     LaunchedEffect(attempt) {
+        if (preview != null) { loading = false; return@LaunchedEffect }
         loading = true
         status = withContext(Dispatchers.IO) {
             runCatching {
@@ -126,7 +106,19 @@ internal fun HistoryPanel(store: RecordStore, book: Notebook, onClose: () -> Uni
         EditPanel(store,target) { editing=null }
         return
     }
-    val records = remember(book, query, onlyPending) { book.filter(query, onlyPending) }
+    var category by remember { mutableStateOf<MemoryCategory?>(null) }
+    var state by remember { mutableStateOf<MemoryState?>(null) }
+    var tags by remember(book, preview) { mutableStateOf(preview.orEmpty()) }
+    LaunchedEffect(book) {
+        if (preview == null) tags = withContext(Dispatchers.Default) {
+            book.entries.associate { it.id to (it.classification ?: MemoryTags.local(it.content)) }
+        }
+    }
+    val records = remember(book, query, onlyPending, category, state, tags) {
+        book.filter(query, onlyPending).filter {
+            category == null && state == null || tags[it.id]?.matches(category, state) == true
+        }
+    }
     var export by remember { mutableStateOf<List<VoiceRecord>>(emptyList()) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
         val selected = export
@@ -161,6 +153,7 @@ internal fun HistoryPanel(store: RecordStore, book: Notebook, onClose: () -> Uni
                 Spacer(Modifier.height(12.dp))
                 Segmented(listOf(false to "全部 ${book.entries.size}",true to "待同步 ${book.pendingIds.size}"),
                     onlyPending) { onlyPending = it }
+                CategoryFilters(category, state, records.size, { category = it }, { state = it })
                 if (loading || status.isNotEmpty() || query.isNotBlank()) {
                     Spacer(Modifier.height(10.dp))
                     Hint(listOfNotNull(if (loading) "正在同步…" else status.ifBlank { null },
@@ -169,7 +162,7 @@ internal fun HistoryPanel(store: RecordStore, book: Notebook, onClose: () -> Uni
             }
             if (records.isEmpty() && !loading) item {
                 Text(when {
-                    query.isNotBlank() -> "没有匹配的记录"
+                    query.isNotBlank() || category != null || state != null -> "没有匹配的记录"
                     onlyPending -> "没有待同步的记录"
                     else -> "还没有可显示的记录"
                 },Modifier.padding(18.dp))
@@ -190,9 +183,22 @@ internal fun HistoryPanel(store: RecordStore, book: Notebook, onClose: () -> Uni
                         Spacer(Modifier.height(8.dp))
                         SelectionContainer { Hint("原文  ${record.raw}") }
                     }
+                    tags[record.id]?.let { TagDetails(record, it, store, preview != null || category != null || state != null) }
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun NotePreferences(settings: Settings) {
+    Section("个人记忆助手") {
+        ToggleRow("结合记忆库回答", "个人问题只查正式档案。关闭后不会改查网页或手机副本。",
+            settings.personalAnswers) { settings.personalAnswers = it }
+        ToggleRow("AI 整理与分类", "先暂存，再后台整理上传。关闭后只在本机整理，不影响 AI 判断意图。",
+            settings.aiCategories) { settings.aiCategories = it }
+        Hint("语音和打字都会交给 AI 判断。值得保留的陈述会自动记下。说“别记”可跳过，修改和删除需要确认。")
+        Hint("使用配置的 AI 服务可能计费。可在全部记录中查看和校正分类。")
     }
 }
 
@@ -257,7 +263,7 @@ internal fun SettingsPanel(
                 var confirmation by remember { mutableStateOf(false) }
                 var enabled by remember { mutableStateOf(settings.localMemory) }
                 Hint(syncDescription(status))
-                Hint("在手机上加密保存档案、健身、工作、项目、随记和语音资料。任何能唤醒大肥鱼的人都可以查询。")
+                Hint("加密副本供浏览和分析使用，对话不搜索副本。能唤醒小记的人也可能查到个人信息。")
                 if (enabled) {
                     GlassButton("立即同步",{ LocalMemory.refresh(context) }, enabled=!status.busy,icon=Glyph.Refresh)
                     TextButton(onClick={ confirmation=true }) { Text("关闭同步并清除副本",color=XiaojiColors.Error) }
@@ -286,9 +292,10 @@ internal fun SettingsPanel(
                 Hint("误唤醒多就调严格，改动灵敏度后请重启语音助手。")
                 ToggleRow("唤醒复核","再次确认是否说了唤醒词", settings.wakeVerify) { settings.wakeVerify = it }
             }
+            NotePreferences(settings)
             Section("记录后反馈") { FeedbackSelector(settings) }
             Section("语音播报") {
-                ToggleRow("念出记录内容","开启后会念出内容和分析，关闭时分析仅显示文字",settings.speakContent) { settings.speakContent = it }
+                ToggleRow("念出记录内容","默认只说记好了。开启后会读出整理后的笔记。",settings.speakContent) { settings.speakContent = it }
                 var rate by remember { mutableFloatStateOf(settings.ttsRate) }
                 Segmented(listOf(.9f to "慢",1f to "正常",1.15f to "快"),rate) {
                     rate = it
@@ -310,7 +317,7 @@ internal fun SettingsPanel(
                 OutlinedTextField(model,{ model = it; settings.model = it },Modifier.fillMaxWidth(),
                     singleLine = true,label = { Text("模型") }, shape = RoundedCornerShape(16.dp))
                 Hint("没有密钥时，明确记事可按原话保存。启用 AI 后，相关记录可能作为问答上下文发送给模型。")
-                ToggleRow("允许联网搜索","明确要求或由 AI 判断需要时查网页。关闭不影响普通 AI 和记忆同步。",settings.webSearch) {
+                ToggleRow("允许联网搜索","公共问题只依据网页回答。关闭后仍可查个人档案和记事。",settings.webSearch) {
                     settings.webSearch = it
                 }
             }
@@ -413,78 +420,6 @@ internal fun syncDescription(status: SyncStatus): String = when {
     status.message.isNotEmpty() -> status.message
     status.checked > 0 -> "本机共 "+status.count+" 条 · "+RecordStore.formatTime(status.checked)+" 同步"
     else -> "还没有本地副本"
-}
-
-@Composable
-internal fun RecallPanel(onClose: () -> Unit, initial: Finding? = null) {
-    val context=LocalContext.current
-    val status by LocalMemory.status.collectAsState()
-    var input by remember { mutableStateOf(if (initial!=null) "备用钥匙" else "") }
-    var last by remember { mutableStateOf<Lookup?>(null) }
-    var result by remember { mutableStateOf(initial) }
-    val focus=androidx.compose.ui.platform.LocalFocusManager.current
-    val window=(context as? android.app.Activity)?.window
-    DisposableEffect(window) {
-        val secure=android.view.WindowManager.LayoutParams.FLAG_SECURE
-        val alreadySecure=window?.attributes?.flags?.and(secure)==secure
-        window?.addFlags(secure)
-        onDispose { if (!alreadySecure) window?.clearFlags(secure) }
-    }
-    fun search(q:String) {
-        input=q
-        focus.clearFocus()
-        val plan=Recall.plan(q,last,typed=true) ?: return
-        last=plan
-        result=when {
-            !Settings(context).localMemory -> Finding("请在设置里开启本地同步。","")
-            else -> RecordStore.recall(plan)
-        }
-    }
-    Page("查记忆",onClose,actions={
-        RoundButton(Glyph.Refresh,"同步记忆",action={LocalMemory.refresh(context)})
-    }) {
-        Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()),
-            verticalArrangement=Arrangement.spacedBy(14.dp)) {
-            Row(Modifier.fillMaxWidth().glass(26).padding(6.dp),verticalAlignment=Alignment.CenterVertically) {
-                TextField(input,{ input=it.take(90) },Modifier.weight(1f),
-                    placeholder={ Text("输入关键词或问题") },colors=fieldColors(),singleLine=true,
-                    keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),
-                    keyboardActions=androidx.compose.foundation.text.KeyboardActions(onSearch={search(input)}))
-                GlassButton("查找",{search(input)},primary=true,enabled=input.isNotBlank())
-            }
-            Text(if (initial!=null) "本机查询 · 示例数据" else syncDescription(status),Modifier.padding(horizontal=8.dp),fontSize=13.sp,color=XiaojiColors.Sub)
-            Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(9.dp)) {
-                listOf("本周训练","本周总结","个人画像","上月体重","最近项目","今天记了什么","个人档案").forEach { q ->
-                    GlassButton(q,{ last=null; search(if(q=="个人档案") "我的个人档案" else q) })
-                }
-            }
-            val finding=result
-            if (finding==null) {
-                Column(Modifier.fillMaxWidth().glass().padding(horizontal=20.dp,vertical=28.dp),
-                    horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)) {
-                    BlueWhale(Phase.IDLE,0f,Modifier.width(148.dp))
-                    Text("想起一件事？",fontSize=23.sp,fontWeight=FontWeight.SemiBold)
-                    Hint("试试「上周锻炼了几天」或「备用钥匙」。可以接着问「那上个月呢」。")
-                    Hint("查询只在本机进行，不会新增记录。")
-                }
-            } else {
-                Column(Modifier.fillMaxWidth().glass(26,true).padding(20.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
-                    if (finding.source.isNotBlank()) Text(finding.source,fontSize=13.sp,color=Color.White.copy(alpha=.85f))
-                    Text(finding.answer,fontSize=20.sp,lineHeight=31.sp,color=Color.White,fontWeight=FontWeight.Medium)
-                }
-                if (finding.items.isNotEmpty()) Text("依据的记录",Modifier.padding(start=5.dp,top=6.dp),
-                    fontSize=18.sp,fontWeight=FontWeight.SemiBold)
-                finding.items.forEach { item ->
-                    Column(Modifier.fillMaxWidth().glass(22).padding(17.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                        Text(item.label,fontSize=14.sp,color=XiaojiColors.Teal,fontWeight=FontWeight.Medium)
-                        Text(item.text,fontSize=17.sp,lineHeight=26.sp)
-                        Text(item.ref,fontSize=12.sp,color=XiaojiColors.Sub)
-                    }
-                }
-            }
-            Spacer(Modifier.height(18.dp))
-        }
-    }
 }
 
 @Composable
@@ -594,7 +529,7 @@ internal fun VoicePreferences(settings:Settings,snapshot:AssistantSnapshot) {
     var result by remember { mutableStateOf(emptyList<String>()) }
     var termsOpen by remember { mutableStateOf(false) }
     Section("对话与识别") {
-        ToggleRow("直接插话","连续对话开启时，说「停」结束，或说「等一下」再追问。",settings.bargeIn) {
+        ToggleRow("直接插话","播报时说「停」结束，或直接追问。无需开启连续对话。",settings.bargeIn) {
             settings.bargeIn=it
         }
         Hint(snapshot.echo)

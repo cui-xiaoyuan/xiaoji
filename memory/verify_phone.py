@@ -8,12 +8,14 @@ import client
 
 
 def phone(request):
+    import re
+    if not re.fullmatch(r"[a-zA-Z0-9.-]+",client.HOST) or client.HOST=="memory.example.com": raise ValueError("Configure memory host")
     # Send the credential via an on-device pipe. No plaintext token in process arguments.
     cmd = """set -eu
     { printf 'Authorization: Bearer phone.'; cat no_backup/memory-device; printf '\\n'; } |
     /system/bin/curl -q -sS --max-time 15 --capath /system/etc/security/cacerts \
         -H @- -H 'Content-Type: application/json' -w '\\n%{http_code}' \
-        https://memory.example.com/v1/memory --data-binary """ + shlex.quote(json.dumps(request))
+        https://""" + client.HOST + """/v1/memory --data-binary """ + shlex.quote(json.dumps(request))
     response = adb('shell','-T','run-as',PKG,'sh','-c',shlex.quote(cmd))
     body, code = response.rsplit(b'\n',1)
     return int(code), json.loads(body)

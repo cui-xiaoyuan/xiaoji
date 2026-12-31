@@ -25,7 +25,7 @@ internal fun AssistantScreen(
     quiet: Boolean = false, onRecall: () -> Unit = {},
     task: TaskSession? = null, onTask: () -> Unit = {},
     reminders: ReminderState = ReminderState(), onReminders: () -> Unit = {}, onWakeHistory: () -> Unit = {},
-    onInsights: () -> Unit = {}
+    reviewCount: Int = 0, onInsights: () -> Unit = {}
 ) {
     val phase = snapshot.phase
     val idle = phase == Phase.IDLE
@@ -80,9 +80,9 @@ internal fun AssistantScreen(
                 fontSize = 32.sp, lineHeight = 42.sp, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
             Spacer(Modifier.height(7.dp))
             val detail = when {
-                !hasMic -> "授权后就能说话，也可以先打字记录"
+                !hasMic -> "授权后就能说话，也可以先文字对话"
                 phase == Phase.ERROR -> snapshot.error.orEmpty()
-                phase == Phase.OFF -> "随时可以打字记一笔"
+                phase == Phase.OFF -> "启动后可以说话或打字"
                 phase == Phase.LOADING -> "正在加载本地语音模型"
                 snapshot.userText.isNotBlank() -> snapshot.userText
                 phase == Phase.LISTENING -> "直接说吧，说完停顿一下"
@@ -96,8 +96,6 @@ internal fun AssistantScreen(
                 Spacer(Modifier.height(16.dp))
                 Text(snapshot.reply, Modifier.fillMaxWidth().glass().padding(20.dp),
                     fontSize = 21.sp, lineHeight = 32.sp, maxLines=if (answering) 4 else Int.MAX_VALUE, overflow=TextOverflow.Ellipsis)
-                if (!answering && snapshot.source.isNotBlank()) Text("来源 · "+snapshot.source,
-                    Modifier.padding(top=10.dp),fontSize=13.sp,color=XiaojiColors.Teal)
             }
             BlueWhale(phase, snapshot.level, Modifier.padding(top = if (spacious) 14.dp else 4.dp)
                 .width(if (result) 158.dp else if (spacious) 288.dp else 230.dp))
@@ -115,7 +113,7 @@ internal fun AssistantScreen(
                 else GlassButton(action, if (phase == Phase.ERROR) onSettings else onMic, primary = true,
                     enabled = answering || idle || !hasMic || phase == Phase.OFF || phase == Phase.ERROR,
                     icon = Glyph.Voice, large = true)
-                RoundButton(Glyph.Write,"打字记录",62,onWrite)
+                RoundButton(Glyph.Write,"文字对话",62,onWrite)
             }
             Spacer(Modifier.height(if (spacious) 40.dp else 23.dp))
             ReminderShortcut(reminders, onReminders)
@@ -125,7 +123,8 @@ internal fun AssistantScreen(
             Row(Modifier.fillMaxWidth().glass(24).clickable(onClick=onInsights).padding(horizontal=20.dp,vertical=14.dp),
                 verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
                 Text("分析与画像",fontSize=18.sp,fontWeight=FontWeight.SemiBold)
-                Text("日报 · 周报 · 月报",Modifier.weight(1f),fontSize=14.sp,color=XiaojiColors.Sub)
+                Text(if(reviewCount>0) "$reviewCount 项待确认" else "日报 · 周报 · 月报",Modifier.weight(1f),
+                    fontSize=14.sp,color=if(reviewCount>0) XiaojiColors.Teal else XiaojiColors.Sub)
                 Symbol(Glyph.Arrow,XiaojiColors.Teal,16)
             }
             Spacer(Modifier.height(12.dp))
@@ -169,7 +168,7 @@ private fun Recent(book: Notebook, onHistory: () -> Unit, onWrite: () -> Unit, o
             Column(Modifier.fillMaxWidth().clickable(onClick = onWrite).padding(vertical = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Text("还没有可显示的记录", color = XiaojiColors.Sub)
-                Text("写下第一条", Modifier.padding(top = 10.dp), color = XiaojiColors.Teal)
+                Text("和小记对话", Modifier.padding(top = 10.dp), color = XiaojiColors.Teal)
             }
         }
         for (record in book.entries.takeLast(3).asReversed()) {

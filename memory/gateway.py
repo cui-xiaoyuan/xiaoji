@@ -12,8 +12,9 @@ sys.path.insert(0, '/opt/xiaoji')
 from memory import DB, dispatch, pack
 from mirror import page
 import phone_notes
+import assistant
 
-PHONE_ACTIONS = {'append_voice','voice_page','owner_name','note_change','note_history'}
+PHONE_ACTIONS = {'assistant_find','assistant_change','classify_note','append_voice','voice_page','owner_name','note_change','note_history'}
 ACTIONS = PHONE_ACTIONS | {'sync_page','summary','get','search','history','measurements','mutate','changes'}
 CLIENTS = Path('/var/lib/xiaoji/devices')
 
@@ -73,7 +74,7 @@ def handle(file):
         return '403 Forbidden',{'ok':False}
     if action not in ACTIONS:
         raise ValueError()
-    write=action in ('mutate','append_voice','note_change')
+    write=action in ('assistant_change','classify_note','mutate','append_voice','note_change')
     db=sqlite3.connect(DB.as_uri()+('?mode=rw' if write else '?mode=ro'),uri=True,timeout=4)
     db.row_factory=sqlite3.Row
     try:
@@ -84,6 +85,14 @@ def handle(file):
             if set(req) != {'action'}:
                 raise ValueError('unexpected_arguments')
             result = owner_name(db)
+        elif action == 'assistant_find':
+            result=assistant.find(db,req)
+        elif action == 'assistant_change':
+            result=assistant.change(db,req)
+        elif action == 'classify_note':
+            result=assistant.classify(db,req)
+        elif action == 'voice_page':
+            result=assistant.page_labels(db, dispatch(db,req))
         elif action == 'note_change':
             result=phone_notes.change(db,req)
         elif action == 'note_history':
