@@ -152,6 +152,10 @@ class RenderTest {
         Page("设置", {}) { NotePreferences(settings) }
     }
 
+    @Test fun standby() = render("standby") {
+        Page("设置",{}) { StandbyPreferences() }
+    }
+
     @Test fun settings() = render("settings") {
         SettingsPanel(Settings(androidx.compose.ui.platform.LocalContext.current),
             AssistantSnapshot(phase = Phase.IDLE, hint = "说「大肥鱼」唤醒"), true,true,true,

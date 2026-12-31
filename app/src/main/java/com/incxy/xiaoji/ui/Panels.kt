@@ -217,6 +217,7 @@ internal fun SettingsPanel(
                     }
                 }
             }
+            StandbyPreferences()
             VoicePreferences(settings,snapshot)
             Section("安静时段") {
                 var hours by remember { mutableStateOf(settings.quietHours) }
@@ -341,6 +342,45 @@ private fun Link(label: String, onClick: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, Modifier.weight(1f))
         Symbol(Glyph.Arrow, side = 17)
+    }
+}
+
+@Composable
+internal fun StandbyPreferences() {
+    val context = LocalContext.current
+    val options = remember(context) { StandbyOptions(context) }
+    var authorized by remember { mutableStateOf(options.authorized) }
+    var seconds by remember { mutableStateOf(options.seconds) }
+    val request = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        authorized = options.authorized
+    }
+    LaunchedEffect(authorized) {
+        while (true) {
+            delay(1500)
+            authorized = options.authorized
+        }
+    }
+    Section("智能待机") {
+        ToggleRow("语音唤醒自动亮屏","确认唤醒词后点亮屏幕",options.wake) { options.set("wake_screen",it) }
+        ToggleRow("唤醒后自动返回首页","关闭后仅在小记已在前台时保持当前页面",options.home) { options.set("home",it) }
+        ToggleRow("对话期间保持亮屏","包括思考、播报和等待追问",options.keep) { options.set("keep",it) }
+        ToggleRow("对话结束后自动熄屏","只在首页生效，操作手机或离开会取消",options.sleep) { options.set("sleep",it) }
+        Text("熄屏等待时间",fontSize=16.sp)
+        StandbyOptions.delays.zip(listOf("10 秒","20 秒","30 秒","1 分钟","2 分钟","永不")).chunked(3).forEach { row ->
+            Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                row.forEach { (value,label) ->
+                    GlassButton(label,{ options.seconds=value; seconds=value },primary=seconds==value,modifier=Modifier.weight(1f))
+                }
+            }
+        }
+        Hint(if (authorized) "设备管理权限已开启，仅用于熄屏。设置了密码时会锁定手机。"
+             else "自动熄屏需要设备管理权限。未授权时沿用系统休眠时间。")
+        GlassButton(if (authorized) "撤销熄屏权限" else "授权自动熄屏",{
+            runCatching {
+                if (authorized) options.revoke() else request.launch(options.request())
+            }.onFailure { Toast.makeText(context,"请在系统的设备管理应用中设置小记",Toast.LENGTH_LONG).show() }
+        })
+        Hint("锁屏密码开启时不会自动进入受保护的桌面。若无法弹出首页，请检查后台弹出界面、锁屏显示和悬浮窗权限。")
     }
 }
 

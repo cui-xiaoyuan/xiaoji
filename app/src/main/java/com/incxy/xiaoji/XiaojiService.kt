@@ -549,6 +549,7 @@ class XiaojiService : Service() {
         if (!isCurrent(turn) || currentTurn !== turn) return
         turn.trace?.step("进入聆听")
         turn.confirmed = true
+        main.post { if (isCurrent(turn)) Standby.wake(this) }
         overlay.show()
         updateNotification("大肥鱼在听")
     }
@@ -1691,6 +1692,7 @@ class XiaojiService : Service() {
             it.copy(phase = Phase.IDLE, hint = "说「大肥鱼」唤醒", level = 0f, continuing = false)
         }
         updateNotification("待命中 · 说「大肥鱼」唤醒")
+        Standby.finished()
         maybeFlushOutbox()
     }
 
@@ -1892,6 +1894,7 @@ class XiaojiService : Service() {
         wakeLock = null
         AssistantBus.reset()
         Log.i(TAG, "服务已停止")
+        Standby.cancel()
         super.onDestroy()
     }
 }

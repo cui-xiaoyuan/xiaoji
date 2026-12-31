@@ -55,6 +55,7 @@ class MainActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
         if (intent?.action == Reminders.OPEN) { fromSettings = false; page = Page.Reminders }
+        Standby.prepare(this,intent)
         setContent { Content() }
 
         refreshPermissions()
@@ -63,14 +64,45 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        Standby.prepare(this,intent)
         if (intent.action == Reminders.OPEN) { fromSettings = false; page = Page.Reminders }
     }
 
     override fun onResume() {
         super.onResume()
+        Standby.resumed(this)
         Reminders.refresh(this)
         LocalMemory.refresh(this)
         refreshPermissions()
+    }
+
+    internal val onHome get() = page == Page.Home
+    internal fun voiceHome() { fromSettings = false; page = Page.Home }
+
+    @Suppress("DEPRECATION")
+    internal fun screenFlags(wake:Boolean, keep:Boolean) {
+        val flags = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if (keep) window.addFlags(flags) else window.clearFlags(flags)
+        val show = wake && !getSystemService(android.app.KeyguardManager::class.java).isDeviceSecure
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(show)
+            setTurnScreenOn(wake)
+        } else {
+            val turn = android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+            val lock = android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
+            if (wake) window.addFlags(turn) else window.clearFlags(turn)
+            if (show) window.addFlags(lock) else window.clearFlags(lock)
+        }
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        Standby.userAction()
+    }
+
+    override fun onStop() {
+        Standby.stopped(this)
+        super.onStop()
     }
 
     private fun refreshPermissions() {
@@ -166,7 +198,7 @@ class MainActivity : ComponentActivity() {
 
         XiaojiTheme {
             when (page) {
-                Page.Home -> AssistantScreen(snapshot) { fromSettings = true; page = Page.Settings }
+                Page.Home -> AssistantScreen(snapshot) { Standby.cancel(); fromSettings = true; page = Page.Settings }
                 Page.Settings -> SettingsPanel(settings, snapshot, hasMic, hasNotify, hasOverlay,
                     onClose = home, onRestartService = ::restartService, onStopService = ::stopService,
                     onStartService = start, onTestSpeak = ::testSpeak,

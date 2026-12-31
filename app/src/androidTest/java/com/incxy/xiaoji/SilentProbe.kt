@@ -6,8 +6,10 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/** Offline by default. A separate public-network-examples mode requires explicit invocation. Never launches an Activity, service, recorder, TTS or media player. */
+/** Offline by default. A separate public-network-examples mode requires explicit invocation. The explicit standby mode launches the installed voice UI and tests screen power. */
 class SilentProbe : Instrumentation() {
+    private var repeatStandby=false
+    private var standby=false
     private var checkPublicExamples=false
     private var mirrorOnly=false
     private var assistantOnly=false
@@ -16,6 +18,8 @@ class SilentProbe : Instrumentation() {
     private var recallOnly=false
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
+        repeatStandby=arguments?.getString("mode")=="standby-repeat"
+        standby=repeatStandby || arguments?.getString("mode")=="standby"
         checkPublicExamples=arguments?.getString("mode")=="public-network-examples"
         assistantOnly=arguments?.getString("mode")=="assistant-read"
         cachedPortrait=arguments?.getString("mode")=="portrait-cache"
@@ -26,6 +30,72 @@ class SilentProbe : Instrumentation() {
     }
 
     override fun onStart() {
+        if (standby) {
+            val result = Bundle()
+            val ctx = targetContext
+            val power = ctx.getSystemService(android.os.PowerManager::class.java)
+            val engine = VoiceEngine(ctx)
+            try {
+                check(!power.isInteractive)
+                check(StandbyOptions(ctx).authorized)
+                val pcm = File(ctx.cacheDir,"standby-wake.pcm").readBytes()
+                val bytes = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+                val audio = FloatArray(bytes.remaining()/2) { bytes.short/32768f }
+                engine.loadKws(Settings(ctx).wakeThreshold)
+                engine.loadAsr()
+                val chunk = VoiceEngine.SAMPLE_RATE * ListeningPolicy.chunkMs / 1000
+                val end = (audio.indices step chunk).first { start ->
+                    engine.feedForWake(audio.copyOfRange(start,minOf(audio.size,start+chunk))) != null
+                } + chunk
+                check(engine.verifyWake(audio.copyOfRange(maxOf(0,end-43200),minOf(audio.size,end))) != null)
+                result.putBoolean("verifiedWake",true)
+                engine.release()
+                runOnMainSync { Standby.wake(ctx) }
+                fun waitFor(ms:Long, test:()->Boolean):Long {
+                    val start=android.os.SystemClock.elapsedRealtime()
+                    while (!test()) {
+                        check(android.os.SystemClock.elapsedRealtime()-start < ms)
+                        Thread.sleep(100)
+                    }
+                    return android.os.SystemClock.elapsedRealtime()-start
+                }
+                result.putLong("wakeMs",waitFor(10000){ power.isInteractive && WakeOverlay.homeVisible })
+                waitFor(20000){ AssistantBus.state.value.phase == Phase.IDLE }
+                runOnMainSync { Standby.finished() }
+                val elapsed=waitFor(24000){ !power.isInteractive }
+                result.putLong("sleepMs",elapsed)
+                check(elapsed in 19500..22000)
+                if (repeatStandby) {
+                    Thread.sleep(1800)
+                    runOnMainSync { Standby.wake(ctx) }
+                    result.putLong("secondWakeMs",waitFor(10000){ power.isInteractive && WakeOverlay.homeVisible })
+                    Thread.sleep(1500)
+                    runOnMainSync { Standby.finished() }
+                    Thread.sleep(3000)
+                    runOnMainSync { Standby.userAction() }
+                    Thread.sleep(18500)
+                    check(power.isInteractive && WakeOverlay.homeVisible)
+                    result.putBoolean("touchCancelled",true)
+                    runOnMainSync { Standby.wake(ctx); Standby.finished() }
+                    Thread.sleep(5000)
+                    runOnMainSync { Standby.wake(ctx) }
+                    Thread.sleep(16500)
+                    check(power.isInteractive && WakeOverlay.homeVisible)
+                    result.putBoolean("rewakeCancelled",true)
+                    runOnMainSync { Standby.finished() }
+                    val last=waitFor(24000){ !power.isInteractive }
+                    result.putLong("lastSleepMs",last)
+                    check(last in 19500..22000)
+                }
+                result.putBoolean("success",true)
+            } catch (e:Exception) {
+                result.putString("failure",e.javaClass.simpleName+" at "+e.stackTrace.firstOrNull())
+            } finally {
+                engine.release()
+                finish(if(result.getBoolean("success")) -1 else 0,result)
+            }
+            return
+        }
         if (portraitOnly) {
             // Check the installed scanner against an in-memory snapshot. Never
             // submit, dismiss, update the vault, or expose a profile or evidence.
