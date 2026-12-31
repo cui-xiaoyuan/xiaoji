@@ -1,6 +1,11 @@
 package com.incxy.xiaoji.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.key
+import com.incxy.xiaoji.inConversation
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.IconButton
@@ -21,6 +26,23 @@ internal fun AssistantScreen(snapshot: AssistantSnapshot, onSettings: () -> Unit
     Box(Modifier.fillMaxSize()) {
         AndroidView(factory = { CompanionView(it) }, modifier = Modifier.fillMaxSize(),
             update = { it.render(snapshot) })
+        if (snapshot.inConversation && (snapshot.userText.isNotBlank() || snapshot.reply.isNotBlank())) {
+            key(snapshot.userText, snapshot.wakeAt) {
+                Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding()
+                    .padding(horizontal = 16.dp, vertical = 18.dp)
+                    .widthIn(max = 560.dp).fillMaxWidth().heightIn(max = 230.dp)
+                    .background(Color(0xF7FFFFFF), RoundedCornerShape(22.dp))
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    if (snapshot.userText.isNotBlank())
+                        Text("我　${snapshot.userText}", color = Color(0xFF375893), fontSize = 17.sp, lineHeight = 24.sp)
+                    if (snapshot.processedText.isNotBlank())
+                        Text("纠正后　${snapshot.processedText}", color = Color(0xFF565E74), fontSize = 15.sp)
+                    if (snapshot.reply.isNotBlank())
+                        Text("小记　${snapshot.reply}", color = Color(0xFF172B50), fontSize = 17.sp, lineHeight = 25.sp)
+                }
+            }
+        }
         IconButton(onClick = onSettings, modifier = Modifier.align(Alignment.TopEnd)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.End))
             .padding(top = 8.dp, end = 16.dp).size(52.dp)

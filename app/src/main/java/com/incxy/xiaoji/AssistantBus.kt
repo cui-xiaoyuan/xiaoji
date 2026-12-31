@@ -19,6 +19,7 @@ data class AssistantSnapshot(
     val phase: Phase = Phase.OFF,
     val hint: String = "服务未启动",
     val userText: String = "",
+    val processedText: String = "",
     val reply: String = "",
     val level: Float = 0f,
     val error: String? = null,
@@ -42,10 +43,21 @@ object AssistantBus {
     val state: StateFlow<AssistantSnapshot> = _state
 
     fun update(transform: (AssistantSnapshot) -> AssistantSnapshot) {
-        _state.update(transform)
+        _state.update { old ->
+            val next=transform(old)
+            when {
+                !next.inConversation -> next.copy(userText="",processedText="",reply="",recordId=null,source="")
+                next.userText.isEmpty() -> next.copy(processedText="")
+                else -> next
+            }
+        }
     }
 
     fun reset() {
         _state.value = AssistantSnapshot()
     }
 }
+
+
+val AssistantSnapshot.inConversation: Boolean
+    get() = phase == Phase.LISTENING || phase == Phase.THINKING || phase == Phase.SPEAKING

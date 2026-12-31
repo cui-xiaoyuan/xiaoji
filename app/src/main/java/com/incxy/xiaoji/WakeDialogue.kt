@@ -19,7 +19,7 @@ internal object WakeDialogue {
     // Use a longer local decode only for these two exact intents, never as a note body.
     fun resolveShort(text: String, retry: () -> String): String {
         val direct = strip(text)
-        if (asksOwner(direct) || nameOnly(direct) || compact(direct).length > 8) return direct
+        if (compact(direct) in setOf("你好","哈喽","在吗") || asksOwner(direct) || nameOnly(direct) || compact(direct).length > 8) return direct
         val full = retry()
         if (!verified(full)) return direct
         val after = strip(full)
@@ -33,7 +33,7 @@ internal object WakeDialogue {
     fun asksOwner(text: String) = owner.matches(compact(text))
     fun nameOnly(text: String) = compact(text).let {
         it.isEmpty() || name.matches(it) ||
-            it in setOf("为鱼","给鱼","鱼","余","于","雨","渔","肥鱼","飞鱼","大鱼","喂","嗯","啊","你好")
+            it in setOf("为鱼","给鱼","鱼","余","于","雨","渔","肥鱼","飞鱼","大鱼","喂","嗯","啊")
     }
     fun shouldAcknowledge(manual: Boolean, confirmed: Boolean, acknowledged: Boolean,
                           hasSpeech: Boolean, elapsed: Long) =

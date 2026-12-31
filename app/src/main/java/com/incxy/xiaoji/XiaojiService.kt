@@ -788,7 +788,7 @@ class XiaojiService : Service() {
         if (samples.isEmpty() || samples.size < MIN_UTTERANCE_SAMPLES || !hadSpeech) {
             turn.trace?.step("声音不足",reply="没听清，请再说一次。")
             AssistantBus.update { it.copy(phase = Phase.SPEAKING, hint = "没听清",
-                reply = if (canPlay(turn)) "" else "没听清，请再说一次。", level = 0f) }
+                reply = "没听清，请再说一次。", level = 0f) }
             updateNotification("没听清，再说一次吧")
             say(turn, "没听清", ok = false) { goIdle(turn) }
             return
@@ -828,13 +828,14 @@ class XiaojiService : Service() {
                 main.post { dropSilently(turn) }
                 return@execute
             }
-            if (cleaned.isBlank() || isMeaningless(cleaned) && SmartNote.command(cleaned)==null) {
+            if (cleaned.isBlank() || isMeaningless(cleaned) && IntentRouter.localReply(cleaned)==null && SmartNote.command(cleaned)==null) {
                 // 只说了唤醒词，或识别出来的只是没有信息量的词：不记录、不播报，直接回待命
                 turn.trace?.step("空指令或仅有语气词，已忽略",input=cleaned)
                 main.post { dropSilently(turn) }
                 return@execute
             }
 
+            AssistantBus.update { it.copy(userText=cleaned) }
             if (!turn.readOnly && turn.noteQuestion==null && learnTerm(turn,cleaned)) return@execute
             val corrected = reviewSpeech(turn,cleaned,samples)
             if (!isCurrent(turn)) return@execute
@@ -850,19 +851,18 @@ class XiaojiService : Service() {
                 turn.trace?.step("只有播报指令",reply=if (instruction.silent) "好的，先不念。" else "请在「请朗读」后说出问题。")
                 AssistantBus.update { it.copy(userText = cleaned,
                     reply = if (instruction.silent) "好的，先不念。" else "请在「请朗读」后说出问题。") }
-                main.post { goIdle(turn) }
+                afterAnswer(turn)
                 return@execute
             }
             turn.readAnswer = instruction.readAnswer
-            AssistantBus.update { it.copy(userText = instruction.text) }
+            AssistantBus.update { it.copy(processedText = corrected.takeIf { value -> value != cleaned }.orEmpty()) }
             try {
                 handleUserText(turn, instruction.text)
             } catch (e:Exception) {
                 turn.trace?.step("处理异常 · "+e.javaClass.simpleName,reply="处理失败，请核对历史。")
                 if (isCurrent(turn)) main.post {
                     if (isCurrent(turn)) {
-                        AssistantBus.update { it.copy(reply="处理失败，请核对历史。") }
-                        goIdle(turn)
+                        failure(turn,"处理失败，请核对历史。")
                     }
                 }
             }
@@ -963,7 +963,7 @@ class XiaojiService : Service() {
                 recordId=null) }
             startListening(next,FloatArray(0))
             updateNotification("可以直接追问")
-        },180)
+        },if (!settings.followUp && !canPlay(turn)) 5000L else 180L)
     }
 
     private fun localAnswer(turn: Turn, finding: Finding, retain: Boolean = true,
@@ -1287,7 +1287,7 @@ class XiaojiService : Service() {
         if (Conversation.repeatAnswer(text)) {
             val last = turn.history.lastOrNull()?.second?.takeIf { it.isNotBlank() }
                 ?.let { Finding(it, turn.web?.source.orEmpty()) }
-                ?: turn.finding?.takeIf { topic != null }
+                ?: turn.finding
             turn.personalTopic = topic
             turn.trace?.step("本机重播上一轮回答")
             localAnswer(turn, last ?: Finding("上一轮没有可以重播的回答。", ""),
@@ -1309,6 +1309,9 @@ class XiaojiService : Service() {
             return localAnswer(turn,Finding(evidence.ifBlank { last?.source ?: "没有可核实的来源。" },""),
                 retain=false,preserveContext=true)
         }
+        IntentRouter.localReply(text)?.let {
+            return localAnswer(turn, Finding(it,""))
+        }
         val key=settings.apiKey
         if (!MemoryTags.canSend(text)) return failure(turn,"这句话不适合发送给 AI，请换个说法。")
         if (key.isBlank()) return failure(turn,"请先配置 AI 密钥。")
@@ -1320,16 +1323,25 @@ class XiaojiService : Service() {
             turn.lookup?.topic=="event" -> "记事"
             else -> "无"
         }
-        val route=IntentRouter.decide(text,previous) {
+        val route=IntentRouter.decide(text,previous,retry={
+            if (!isCurrent(turn)) null else
+                AiClient.noteCompletion(key,settings.baseUrl,settings.model,it,IntentRouter.retryPrompt,16,turn.requests)
+        }) {
             AiClient.noteCompletion(key,settings.baseUrl,settings.model,it,IntentRouter.prompt,16,turn.requests)
         }
         if (!isCurrent(turn)) return
         turn.trace?.step("AI 意图 · "+(route?.name ?: "未确认"))
         when (route) {
             null -> return failure(turn,"AI 暂时没听懂，请再说一次。")
+            IntentRoute.CHAT -> {
+                val answer=AiClient.noteCompletion(key,settings.baseUrl,settings.model,text,IntentRouter.chatPrompt,240,turn.requests)
+                if (answer.isNullOrBlank() || Recall.clean(answer) in setOf("好","好的","嗯","知道了"))
+                    return failure(turn,"没能回答这句话，可以换个说法吗？")
+                return localAnswer(turn, Finding(answer,""))
+            }
             IntentRoute.PASS -> {
                 turn.personalTopic=topic
-                return localAnswer(turn,Finding("好的。",""),retain=false,preserveContext=true)
+                return localAnswer(turn,Finding("这句话没有保存。",""),retain=false,preserveContext=true)
             }
             IntentRoute.CLARIFY -> return localAnswer(turn,Finding("请带上内容说“记一下”“查档案”或“查网页”。",""),retain=false)
             IntentRoute.NOTE -> {
@@ -1547,7 +1559,7 @@ class XiaojiService : Service() {
             else -> "已记下。"
         }
         AssistantBus.update { it.copy(phase=Phase.SPEAKING,recordId=record.id,hint="已记下，待同步",
-            reply=record.content,replySeq=System.currentTimeMillis()) }
+            reply=if(settings.speakContent) spoken+record.content else spoken,replySeq=System.currentTimeMillis()) }
         turn.trace?.step("手机已暂存",reply=spoken)
         say(turn,if(settings.speakContent) spoken+record.content else spoken) { afterAnswer(turn) }
         ioExecutor.execute { runCatching { store.flushOutbox() } }
@@ -1555,7 +1567,7 @@ class XiaojiService : Service() {
 
     // Never restart the microphone or interrupt a newer utterance for a late result.
     private fun afterUpload(record:VoiceRecord,note:SmartNote.Prepared) {
-        AssistantBus.update { if(it.recordId==record.id) it.copy(reply=record.content,hint="已同步") else it }
+        AssistantBus.update { if(it.recordId==record.id) it.copy(hint="已同步") else it }
         val phrase=NoteMeaning.candidate(note.body,note.unclear) ?: return
         fun relevant()=settings.followUp && settings.personalAnswers && settings.aiCategories &&
             currentTurn?.lookup?.focus==record.id && record.id==store.recentTarget()?.id

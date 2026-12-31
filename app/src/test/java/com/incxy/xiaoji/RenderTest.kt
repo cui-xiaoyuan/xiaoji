@@ -169,6 +169,12 @@ class RenderTest {
     }
 
 
+    @Test @Config(qualifiers = "w320dp-h640dp-xhdpi")
+    fun longAnswer() = render("long-answer") {
+        AssistantScreen(AssistantSnapshot(phase = Phase.LISTENING, continuing=true,
+            userText="薄和放在哪里", processedText="薄荷放在哪里", reply="薄荷在阳台的花盆里。".repeat(12))) {}
+    }
+
     @Test fun saved() = render("saved") {
         AssistantScreen(AssistantSnapshot(phase = Phase.IDLE,recordId = "last",
             userText = "帮我记一下，傍晚去河边拍日落",reply = notes.entries.last().content)) {}
@@ -177,7 +183,7 @@ class RenderTest {
     @Test @Config(qualifiers = "w360dp-h720dp-xxhdpi")
     fun answer() = render("answer") {
         AssistantScreen(AssistantSnapshot(phase = Phase.SPEAKING, userText = "备用钥匙在哪里？",
-            reply = "备用钥匙在玄关第二个抽屉。".repeat(8))) {}
+            reply = "备用钥匙在玄关第二个抽屉。")) {}
     }
 
 
